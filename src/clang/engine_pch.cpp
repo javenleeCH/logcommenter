@@ -189,19 +189,28 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
   (void)err;
   if (args.file.empty() || compileJson.empty()) return false;
   namespace fs = std::filesystem;
-  // 与 runClangEngine 相同的取参路径（复用 .logc-idx 索引缓存）
+  // 入口统一绝对化（与 prepareEngine 相同理由）：后台 detach 自调以绝对路径
+  // 传参，但外部也可能相对调用；缓存键/目录必须落在绝对路径上。
+  std::string cc = compileJson;
+  {
+    std::error_code aec;
+    if (fs::path ap = fs::absolute(fs::path(compileJson), aec);
+        !aec && !ap.empty())
+      cc = ap.string();
+  }
+  // 与 prepareEngine 相同的取参路径（复用 .logc-idx 索引缓存）
   CompileIndex idx;
-  std::string cache = compileJson + ".logc-idx";
+  std::string cache = cc + ".logc-idx";
   std::string ierr;
-  if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
-    if (!idx.build(compileJson, &ierr)) return false;
+  if (!idx.loadCache(cache, cc) || idx.isStale()) {
+    if (!idx.build(cc, &ierr)) return false;
     idx.saveCache(cache);
   }
   std::string entry;
   if (!idx.readEntry(args.file, &entry)) return false;
   std::string rd = findResourceDir(exePath, nullptr);
   std::string preamble = extractPreamble(readAllBytes(args.file));
-  PchPaths pcp = pchPathsFor(compileJson, entry, rd, preamble);
+  PchPaths pcp = pchPathsFor(cc, entry, rd, preamble);
   std::error_code ec;
   if (fs::exists(pcp.pch, ec)) return true;  // 幂等
   if (preamble.empty()) {
@@ -280,7 +289,7 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
     return false;
   }
   fs::remove(tmpPch, ec);  // rename 失败但目标已存在的残留
-  pruneStalePchDirs(compileJson, pcp.dir);
+  pruneStalePchDirs(cc, pcp.dir);
   return true;
 }
 

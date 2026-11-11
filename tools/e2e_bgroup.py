@@ -222,6 +222,20 @@ def main():
     if json.dumps(d_warm) != json.dumps(d_var):
         fail("pch: warm output differs from bare parse: %s vs %s" %
              (json.dumps(d_warm), json.dumps(d_var)))
+    # H2) 相对 --compile-commands：缓存命中路径不得因 cwd 相对而失配。
+    #     曾把相对 -include-pch 按 fdebug-compilation-dir 二次拼接成
+    #     <db_dir>/build/…，PCH 永远命中不了（加速失效但功能不坏）。
+    #     暖跑 stderr 必须干净，且输出与裸解析完全一致。
+    rel_cc = os.path.relpath(cc_noise, os.getcwd())
+    r2 = subprocess.run([exe, "--inject", "--file", noise_src, "--var",
+                         "imageCount", "--compile-commands", rel_cc],
+                        capture_output=True, text=True)
+    if r2.returncode != 0:
+        fail("rel-path warm run failed: %s" % r2.stderr)
+    if r2.stderr.strip():
+        fail("rel-path warm run must be silent, got: %s" % r2.stderr)
+    if json.dumps(json.loads(r2.stdout)) != json.dumps(d_var):
+        fail("rel-path warm output differs from bare parse")
     clean(cc_noise)
 
     # I) 编译参数缺失降级（规划 §6.1）：查不到条目不得报错退出；仍产出模板

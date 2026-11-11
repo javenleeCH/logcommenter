@@ -364,10 +364,21 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
                    const std::string &compileJson, const std::string &exePath,
                    EnginePrep *prep, std::string *err, std::string *warn) {
   namespace fs = std::filesystem;
-  std::string cache = compileJson + ".logc-idx";
+  // 入口统一绝对化（CLI 与会话共用）：--compile-commands 传相对路径时，派生的
+  // .logc-idx/.logc-pch 缓存路径与 -include-pch 都会按 cwd 漂移（cc1 还会按
+  // fdebug-compilation-dir 二次拼接相对 PCH 路径，导致缓存永远 miss）。后续全部
+  // 使用点改用 cc。
+  std::string cc = compileJson;
+  {
+    std::error_code aec;
+    if (fs::path ap = fs::absolute(fs::path(compileJson), aec);
+        !aec && !ap.empty())
+      cc = ap.string();
+  }
+  std::string cache = cc + ".logc-idx";
   if (idx.size() == 0 || idx.isStale()) {
-    if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
-      if (!idx.build(compileJson, err)) return false;
+    if (!idx.loadCache(cache, cc) || idx.isStale()) {
+      if (!idx.build(cc, err)) return false;
       idx.saveCache(cache);
     }
   }
@@ -391,13 +402,13 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
   if (!std::getenv("LOGC_DISABLE_PCH")) {
     std::string preamble = extractPreamble(readAllBytes(args.file));
     if (!preamble.empty()) {
-      prep->pcp = pchPathsFor(compileJson, entry, prep->rd, preamble);
+      prep->pcp = pchPathsFor(cc, entry, prep->rd, preamble);
       std::error_code ec;
       if (fs::exists(prep->pcp.pch, ec)) {
         prep->usePch = true;
       } else if (!fs::exists(prep->pcp.errorMarker, ec) &&
                  !pchBuildInFlight(prep->pcp)) {
-        spawnDetachedPchBuild(exePath, args, compileJson);
+        spawnDetachedPchBuild(exePath, args, cc);
       }
     }
   }
