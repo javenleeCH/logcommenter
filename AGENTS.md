@@ -146,7 +146,8 @@
   `-isystem` 对它们无效。
 - 版本目录命名有两套：打包/预编译工具链用完整版本（`23.1.3`）；LLVM 构建树用仅 major（`23`，
   由 `get_clang_resource_dir` 决定）。`findResourceDir`（`src/clang/engine_pch.cpp`）按
-  `<exeDir>/lib/clang/<ver>` → 编译期 bake 的 `LOGC_LLVM_BIN_DIR`（默认 "."）→ `<exeDir>` 兜底探测，
+  `<exeDir>/lib/clang/<ver>` → 编译期 bake 的 `LOGC_LLVM_BIN_DIR`（默认 "."）→ 逐级向上
+  （最多 3 层）探测 `<p>/.toolchain` 与 `<p>`（开发布局：exe 在 `build/<preset>/` 下）→ `<exeDir>` 兜底，
   优先精确匹配 `CLANG_VERSION_STRING`，否则接受任何含 `include/stddef.h` 的版本目录。
 - 预编译工具链的内置头已随 `cmake --install` 安装到 `.toolchain/lib/clang/<ver>/include`；
   CI/打包时从该目录复制版本目录到 exe 旁即可（不再依赖 `clang-resource-headers` 构建 target）。
@@ -206,7 +207,7 @@
   的 `preamble.hpp.pch`；哈希 = clang 版本 + resource-dir + 编译参数原文 +
   指令层 preamble（`src/logengine/preamble.{h,cpp}`：保留全部指令/注释行、
   代码行置空保行号——指令层决定预处理状态，与全量解析等价）。装载走
-  `-Xclang -include-pch`（cl/gcc 驱动模式通用）。三个坑：
+  `-Xclang -include-pch`（cl/gcc 驱动模式通用）。四个坑：
   1. 进程内 ToolInvocation **不走**驱动的 job 派生：/Fp、-o、-x c++-header
      全被忽略（ProgramAction 停在编译语义、输出名被派生成 obj 名）——
      PCH 输出必须用自定义 action 在 BeginSourceFileAction 里钉死
@@ -217,6 +218,12 @@
      的流）；失败经 error marker 文件沉淀防反复 spawn。PCH 装载失败自动弃
      缓存裸解析重试（头文件被改等）。删除 `.logc-pch` 即强制重建；
      `LOGC_DISABLE_PCH=1` 可整体跳过（测试隔离用，e2e 脚本的 run 均已带）。
+  4. **PCH/索引缓存路径必须在 engine 入口绝对化**：`--compile-commands` 传相对
+     路径时，相对 `-include-pch` 会被 cc1 按 `fdebug-compilation-dir` 二次拼接
+     （db 目录 + 相对路径），PCH 永远 miss——装载失败还会静默回退裸解析，功能
+     不坏、加速失效，极难发现（E2E 全带 `LOGC_DISABLE_PCH=1` 曾完全掩盖此缺陷；
+     bgroup H2 场景钉住回归）。`prepareEngine`（CLI 与会话共用）/`buildPchCache`
+     入口的 `fs::absolute` 统一转绝对就是为此，勿删。
 - CLI stderr 协议只承载自身 error：`EngineAction::BeginSourceFileAction` 里
   `CI.getDiagnostics().setIgnoreAllWarnings(true)`（LLVM 23 的 -w 等价物，仅
   Warning 级；Error/Fatal 保留——解析失败必须能诊断），clang 对被分析源码的
@@ -243,6 +250,9 @@
   精度，同秒重写 db 靠 size 变化兜住；键在 saveCache 时必须 JSON 转义——v2 未转义时
   Windows 反斜杠路径经缓存往返被 loadCache 的转义解析吞掉 `\`，第二次查找必失败
   （B-group E2E 在 Windows 从未绿过即此因）。改了 compile_commands 后行为异常仍可先删它。
+- B-group E2E（`tools/e2e_bgroup.py`）双平台跑（CI ast job 不再 Linux-only）：
+  clang++ 解析顺序 `LOGC_CLANGXX` > PATH > 仓库 `.toolchain/bin`——Windows 本机与
+  runner 都没有系统 clang++，用 fetch 下来的预编译工具链即可。
 - compile_commands 路径匹配：比较必须走 `normalizeCompare`（统一斜杠 + Windows 盘符/路径段
   小写折叠，Linux 保持大小写敏感）。VSCode `document.uri.fsPath` 返回小写盘符 `d:\...`，
   而条目常存大写 `D:/...`；`_fullpath`/GetFullPathName 保留盘符原始大小写、不折叠，只统一
