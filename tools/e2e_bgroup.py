@@ -36,6 +36,21 @@ def fail(msg):
     sys.exit("FAIL: " + msg)
 
 
+def find_clangxx():
+    """clang++ 解析：环境变量 LOGC_CLANGXX > PATH > 仓库 .toolchain/bin。
+    Windows 本机与 CI 都没有系统 clang++，但 fetch 的预编译工具链里有；
+    开发机把工具链加进 PATH 或设 LOGC_CLANGXX 亦可。"""
+    cc = os.environ.get("LOGC_CLANGXX") or shutil.which("clang++")
+    if cc:
+        return cc
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("clang++.exe", "clang++"):
+        cand = os.path.join(root, ".toolchain", "bin", name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
 def run(exe, args):
     r = subprocess.run([exe] + args, capture_output=True, text=True, encoding="utf-8",
                        env=dict(os.environ, LOGC_DISABLE_PCH="1"))
@@ -130,9 +145,10 @@ def main():
     content = content.replace('"friend_widget.h"', '"friend_widget_e2e.h"')
     with open(applied, "w", encoding="utf-8") as f:
         f.write(content)
-    cc = shutil.which("clang++")
+    cc = find_clangxx()
     if not cc:
-        fail("clang++ not found; cannot verify applied copy compiles")
+        fail("clang++ not found (LOGC_CLANGXX / PATH / .toolchain/bin); "
+             "cannot verify applied copy compiles")
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
                         applied], capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
