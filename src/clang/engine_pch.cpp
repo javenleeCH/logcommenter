@@ -86,6 +86,18 @@ std::string findResourceDir(const std::string &exePath, std::string *err) {
   }
   std::string rd = probeResourceDirUnder(absDir);
   if (rd.empty()) rd = probeResourceDirUnder(fs::path(LOGC_LLVM_BIN_DIR));
+  if (rd.empty()) {
+    // 开发布局：exe 在 <repo>/build/<preset>/，工具链资源头在
+    // <repo>/.toolchain/lib/clang/<major>。逐级向上（最多 3 层）探测
+    // .toolchain 与裸前缀（后者覆盖 exe 装在 <repo>/build/bin/ 的变体）。
+    fs::path cur = absDir;
+    for (int i = 0; i < 3 && rd.empty(); ++i) {
+      cur = cur.parent_path();
+      if (cur.empty()) break;
+      rd = probeResourceDirUnder(cur / ".toolchain");
+      if (rd.empty()) rd = probeResourceDirUnder(cur);
+    }
+  }
   if (rd.empty()) rd = absDir.string();
   return rd;
 }
