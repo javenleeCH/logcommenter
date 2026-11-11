@@ -59,6 +59,17 @@ def run(exe, args):
     return json.loads(r.stdout)
 
 
+def run_quiet(exe, args, **kw):
+    """PCH 相关场景用：不注入 LOGC_DISABLE_PCH，且剥掉 LOGCOMMENTER_DEBUG——
+    CI 的 E2E step export 了 LOGCOMMENTER_DEBUG=1，若不剥掉，engine 会向
+    stderr 打 [logc] 资源探测信息，与"暖跑 stderr 必须干净"的断言冲突；
+    同时 -v 会改 clang 行为。留 LOGC_DISABLE_PCH 未设（默认启用）。"""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("LOGCOMMENTER_DEBUG", "LOGC_DISABLE_PCH")}
+    return subprocess.run([exe] + args, capture_output=True, text=True,
+                          encoding="utf-8", env=env, **kw)
+
+
 def apply_edits(path, edits):
     """按 (line,col) 从后往前应用 TextEdit（同文件多 edit 时行号不偏移）。"""
     lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
@@ -229,12 +240,13 @@ def main():
     if not pchs:
         fail("pch: cache not built: %s" % os.listdir(pch_root) if
              os.path.isdir(pch_root) else "no pch dir")
-    rw = subprocess.run([exe, "--inject", "--file", noise_src, "--var",
-                         "imageCount", "--compile-commands", cc_noise],
-                        capture_output=True, text=True, encoding="utf-8")
+    rw = run_quiet(exe, ["--inject", "--file", noise_src, "--var",
+                         "imageCount", "--compile-commands", cc_noise])
     if rw.returncode != 0:
         fail("pch warm run failed: %s" % rw.stderr)
     d_warm = json.loads(rw.stdout)
+    if rw.stderr.strip():
+        fail("pch warm run must be silent, got: %s" % rw.stderr)
     if json.dumps(d_warm) != json.dumps(d_var):
         fail("pch: warm output differs from bare parse: %s vs %s" %
              (json.dumps(d_warm), json.dumps(d_var)))
@@ -243,15 +255,24 @@ def main():
     #     <db_dir>/build/…，PCH 永远命中不了（加速失效但功能不坏）。
     #     暖跑 stderr 必须干净，且输出与裸解析完全一致。
     rel_cc = os.path.relpath(cc_noise, os.getcwd())
-    r2 = subprocess.run([exe, "--inject", "--file", noise_src, "--var",
-                         "imageCount", "--compile-commands", rel_cc],
-                        capture_output=True, text=True)
+    hashes_before = set(os.listdir(pch_root)) if os.path.isdir(pch_root) else set()
+    r2 = run_quiet(exe, ["--inject", "--file", noise_src, "--var",
+                         "imageCount", "--compile-commands", rel_cc])
     if r2.returncode != 0:
         fail("rel-path warm run failed: %s" % r2.stderr)
     if r2.stderr.strip():
         fail("rel-path warm run must be silent, got: %s" % r2.stderr)
     if json.dumps(json.loads(r2.stdout)) != json.dumps(d_var):
         fail("rel-path warm output differs from bare parse")
+    # 必须命中同一个缓存目录：相对拼写不得另立 root（哈希目录集合不变，
+    # 也不得出现 miss 后台重建留下的 tmp 构建残留）。
+    hashes_after = set(os.listdir(pch_root)) if os.path.isdir(pch_root) else set()
+    if hashes_after != hashes_before:
+        fail("rel-path run must reuse the same pch hash dir: %s -> %s" %
+             (sorted(hashes_before), sorted(hashes_after)))
+    for name in hashes_after:
+        if ".tmp" in name:
+            fail("rel-path run left a build-in-flight tmp: %s" % name)
     clean(cc_noise)
 
     # I) 编译参数缺失降级（规划 §6.1）：查不到条目不得报错退出；仍产出模板
