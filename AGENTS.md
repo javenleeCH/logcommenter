@@ -55,7 +55,11 @@
   `addHeaderInclude`（与容器 `<sstream>` 同一机制），补
   `#include <iostream> // [obs-auto]`；[obs-auto] 标记供 strip 一并移除，
   保证闭环字节级还原。自定义模板用其他库（spdlog 等）的头由用户负责。
-  回归：e2e_bgroup O 组（tests/e2e/noiostream_sample.cpp）。
+  **插入点只取文件头 include 块**（第一条真实代码行之前的最后一条 include；
+  注释/预处理行不算代码，stripLineComments 带块注释/字面量状态跟踪）——
+  skia SkFontMgr_win_dw.cpp 在 EOF 还有一条 include（供内联定义），取全文件
+  最后一条会把 <iostream> 排到所有代码之后，apply 后编译不过且幂等检查失败。
+  回归：e2e_bgroup O 组（tests/e2e/noiostream_sample.cpp，文末带 trailing include）。
 - `--template`（自定义观测日志模板）：`{var}/{expr}/{type}` 单趟替换不递归
   （`logengine/format_table::renderObsTemplate`）；不可流式时 {expr} 为地址形式；
   幂等标记 = 首个 {expr} 前的渲染前缀（换模板即换约定，旧行不再匹配属预期）；

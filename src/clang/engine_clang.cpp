@@ -709,24 +709,85 @@ class EngineAction : public ASTFrontendAction {
   }
 
  private:
+  // 去掉单行里的 // 与 /* */ 注释（跨行块注释状态经 inBlock 传递），保留
+  // 字符串/字符字面量内容，避免字面量里的注释记号被误判。供识别"真实代码行"。
+  static std::string stripLineComments(StringRef line, bool &inBlock) {
+    std::string out;
+    size_t i = 0, n = line.size();
+    while (i < n) {
+      if (inBlock) {
+        size_t close = line.find("*/", i);
+        if (close == StringRef::npos) {
+          i = n;
+        } else {
+          inBlock = false;
+          i = close + 2;
+        }
+        continue;
+      }
+      char c = line[i];
+      if (c == '/' && i + 1 < n && line[i + 1] == '/') break;
+      if (c == '/' && i + 1 < n && line[i + 1] == '*') {
+        inBlock = true;
+        i += 2;
+        continue;
+      }
+      if (c == '"' || c == '\'') {
+        char q = c;
+        out += c;
+        ++i;
+        while (i < n) {
+          if (line[i] == '\\' && i + 1 < n) {
+            out += line[i];
+            out += line[i + 1];
+            i += 2;
+            continue;
+          }
+          out += line[i];
+          if (line[i] == q) {
+            ++i;
+            break;
+          }
+          ++i;
+        }
+        continue;
+      }
+      out += c;
+      ++i;
+    }
+    return out;
+  }
+
   // 头文件 include edit：主文件已含该 include 则跳过（幂等）；否则插到
-  // 最后一条 #include 行之后（无 include 时插到文件开头）。行尾列语义与
-  // 观测插入一致（col = 行长+1，插在换行符之前）。
+  // **文件头 include 块**的最后一条 #include 之后（头部无 include 时插到
+  // 文件开头）。真实工程回归（skia SkFontMgr_win_dw.cpp）：EOF 处还有一条
+  // #include（供内联定义用），若取全文件最后一条 include，自动补的
+  // <iostream> 会落在所有代码之后，apply 后编译不过、幂等检查也随之失败。
+  // 因此只统计第一条真实代码行之前的 include；注释/预处理行不算代码
+  // （带块注释与字符串字面量状态跟踪）。行尾列语义与观测插入一致
+  // （col = 行长+1，插在换行符之前）。
   void addHeaderInclude(SourceManager &SM, const std::string &header) {
     const FileID fid = SM.getMainFileID();
     StringRef buf = SM.getBufferData(fid);
     bool has = false, anyInc = false;
     size_t lastIncEnd = 0, pos = 0;
+    bool inBlock = false, seenCode = false;
     for (;;) {
       size_t nl = buf.find('\n', pos);
       size_t end = (nl == StringRef::npos) ? buf.size() : nl;
       StringRef line = buf.slice(pos, end);
-      StringRef t = line.ltrim(" \t");
-      if (t.starts_with("#") &&
-          t.drop_front(1).ltrim(" \t").starts_with("include")) {
-        if (line.find(header) != StringRef::npos) has = true;
-        lastIncEnd = end;
-        anyInc = true;
+      std::string code = stripLineComments(line, inBlock);
+      StringRef t = StringRef(code).trim();
+      if (t.starts_with("#")) {
+        if (t.drop_front(1).ltrim(" \t").starts_with("include")) {
+          if (t.find(header) != StringRef::npos) has = true;
+          if (!seenCode) {
+            lastIncEnd = end;
+            anyInc = true;
+          }
+        }
+      } else if (!t.empty()) {
+        seenCode = true;
       }
       if (nl == StringRef::npos) break;
       pos = nl + 1;

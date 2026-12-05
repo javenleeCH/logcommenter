@@ -181,9 +181,11 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 分阶段耗时（`LOGC_TIMING=1`，GrPipeline.cpp）：**88–92% 在 clang 解析主文件 + AST 匹配**（裸解析 1715ms / PCH 命中 675ms）；索引构建 46ms、缓存加载 11ms、单条定位 0.2ms、其余 setup/teardown 合计 <100ms。优化杠杆只在 PCH 与解析本身。
 
 - 目标覆盖 `int` / `SkPixmap` 对象（地址兜底）/ `vector<const char*>` / `vector<int>`（容器内容打印 IIFE + 自动补 `<sstream>`）；全部 strip 后**字节级还原**、重复注入 **0 新 edit**。
-- 真实工程暴露并已修复两个 P0：
+- 扩大样本（20 个 TU 均匀抽样，覆盖 ports/gpu/core/effects/sksl/场景图/sample apps）：**18 个可注入目标全部通过 inject → 幂等 → strip 字节级还原**；单文件 inject 0.6–2.3s（中位 1.15s，无 PCH 命中）。其余 2 个的候选变量是类成员而非函数局部变量，引擎正确返回 0 edit。
+- 真实工程暴露并已修复三个 P0：
   1. 观测行用 `std::cout` 但 Skia TU 不 include `<iostream>` → apply 后编译不过。现引擎自动补 `#include <iostream> // [obs-auto]`（与 `<sstream>` 同机制），strip 连自动 include 一并移除。回归：E2E O 组。
   2. gn 生成的 db 全相对路径，绝对路径查询落逐条 seek+read 的线性兜底（~100ms/查）。现建索引时预计算绝对归一键（索引 v4，`"a"` 字段持久化），定位 0.2ms。回归：`index_read_relative_file_via_directory` 单测。
+  3. 自动补的 include 原取"全文件最后一条 `#include` 之后"，而 `SkFontMgr_win_dw.cpp` 在 EOF 还有一条 include（供内联定义）→ `<iostream>` 被排到所有代码之后，apply 后编译不过、幂等检查随之失败。现只取**文件头 include 块**（第一条真实代码行之前）的最后一条 include。回归：O 组 fixture 文末带 trailing include。
 
 ## Release
 
