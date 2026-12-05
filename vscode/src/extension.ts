@@ -1,6 +1,12 @@
 // LogCommenter VSCode 插件薄壳（M2，TypeScript）
-// 职责：拿选区/光标 → 调短生命周期 CLI → 解析 TextEdit JSON → applyEdit 落地。
-// 不解析源码、不常驻进程；所有语义决策在 CLI（LogEngine）内。
+// 职责：拿选区/光标 → 调引擎（长驻 MCP 服务优先，短生命周期 CLI 自动回退）
+// → 解析 TextEdit JSON → applyEdit 落地。不解析源码；所有语义决策在
+// CLI/引擎（LogEngine）内，插件只做选区→调用→applyEdit。
+//
+// MCP 优先（logcommenter.useMcp，默认开）：<cli> --mcp 常驻服务，索引 +
+// 探查过 TU 的 AST 缓存，重复观测免重 parse（实测 0.92s→0.026s）。
+// 旧版 CLI 不支持 --mcp / 握手失败 / 进程崩溃 / 请求超时 → 回退短生命周期
+// CLI（行为与旧版完全一致）；旧版 CLI 本会话永久回退，崩溃则下次调用重建。
 //
 // 协议（CLI 输出，见 src/logengine/text_edit.{h,cpp}）：
 //   单文件：{ "file": "a.cpp", "edits": [...] }
@@ -15,6 +21,9 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as https from 'https';
 import { byteColToUtf16, utf16ColToByte, normalizeGroups, EditGroup } from './protocol';
+import {
+  McpClient, McpError, McpSpawnError, McpUnsupportedError, cliArgsToToolCall
+} from './mcp';
 
 const CLI_TIMEOUT_MS = 20000;
 // CLI 自动下载：GitHub release latest 的固定 asset 名（见 .github/workflows/release.yml）
@@ -23,6 +32,16 @@ const RELEASE_BASE =
 
 let channel: vscode.OutputChannel | undefined;
 let _context: vscode.ExtensionContext | undefined;
+
+// ---------------------------------------------------------------------------
+// MCP 长驻服务（优先路径）：会话状态与回退策略
+// ---------------------------------------------------------------------------
+
+let mcpClient: McpClient | undefined;
+// 本会话永久回退 CLI：旧版 CLI 不支持 --mcp，或连续失败达上限
+let mcpFallback = false;
+let mcpFailCount = 0;
+const MCP_MAX_CONSECUTIVE_FAILURES = 3;
 
 export function activate(context: vscode.ExtensionContext): void {
   _context = context;
@@ -37,7 +56,9 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  // 薄壳无常驻资源
+  // 长驻 MCP 子进程必须显式杀掉（CLI 回退路径无常驻资源）
+  mcpClient?.dispose();
+  mcpClient = undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +308,82 @@ async function runCli(args: string[]): Promise<CliResult> {
 }
 
 // ---------------------------------------------------------------------------
+// 统一操作入口：MCP 优先 + CLI 自动回退
+// ---------------------------------------------------------------------------
+
+// 取（必要时重建）MCP 客户端：进程崩溃后 alive=false，下次调用自动重新
+// spawn + 握手。spawn ENOENT 且未配置路径时复用 CLI 自动下载再重试一次。
+async function ensureMcpClient(): Promise<McpClient> {
+  if (mcpClient && mcpClient.alive) return mcpClient;
+  mcpClient = undefined;
+  const { bin, configuredPath } = resolveCli(rootDir());
+  const opts = (b: string) => ({
+    bin: b,
+    onLog: (line: string) => channel?.appendLine('[mcp] ' + line),
+    onExit: (code: number | null) =>
+      channel?.appendLine('[mcp] 进程退出 code=' + code)
+  });
+  channel?.appendLine('[mcp] spawn ' + bin + ' --mcp');
+  try {
+    mcpClient = await McpClient.start(opts(bin));
+  } catch (err) {
+    if (err instanceof McpSpawnError && err.code === 'ENOENT' && !configuredPath) {
+      const auto = await autoDownloadCli();
+      channel?.appendLine('[mcp] spawn ' + auto + ' --mcp');
+      mcpClient = await McpClient.start(opts(auto));
+    } else {
+      throw err;
+    }
+  }
+  return mcpClient;
+}
+
+// 命令统一走这里：构造好的 CLI args 先换算 MCP tools/call（两条路径共用
+// 同一份操作描述）；MCP 不可用时回退 runCli，行为与旧版完全一致。
+// 回退策略：
+//   - useMcp=false / args 无法映射 → 直接 CLI；
+//   - 旧版 CLI（McpUnsupportedError）→ 本会话永久回退（记 channel 日志）；
+//   - 进程/协议级失败（崩溃、握手失败、超时、JSON-RPC error）→ 本次操作
+//     回退 CLI，连续失败达上限后本会话永久回退；
+//   - 工具级 isError（引擎错误）→ 与 CLI 路径同因，直接提示不重复执行。
+async function runOperation(args: string[]): Promise<CliResult> {
+  const useMcp = vscode.workspace.getConfiguration('logcommenter')
+    .get<boolean>('useMcp', true);
+  const call = useMcp && !mcpFallback ? cliArgsToToolCall(args) : undefined;
+  if (call) {
+    try {
+      const client = await ensureMcpClient();
+      channel?.appendLine('[mcp] tools/call ' + call.name + ' ' +
+        String(call.arguments.file ?? ''));
+      const out = await client.callTool(call.name, call.arguments);
+      mcpFailCount = 0;
+      if (out.isError) {
+        // 引擎级错误（文本与 CLI stderr 同源）：直接抛给命令提示
+        throw new Error(out.text);
+      }
+      // warning 项对齐 CLI stderr 的降级提示体验
+      return { stdout: out.text, stderr: out.warning };
+    } catch (err) {
+      if (err instanceof McpUnsupportedError) {
+        mcpFallback = true;
+        channel?.appendLine('[mcp] ' + err.message + '；本会话永久回退短生命周期 CLI');
+      } else if (err instanceof McpError) {
+        if (++mcpFailCount >= MCP_MAX_CONSECUTIVE_FAILURES) {
+          mcpFallback = true;
+          channel?.appendLine('[mcp] 连续 ' + mcpFailCount +
+            ' 次失败，本会话永久回退短生命周期 CLI');
+        } else {
+          channel?.appendLine('[mcp] 回退 CLI：' + err.message);
+        }
+      } else {
+        throw err; // 引擎级错误：不回退（CLI 同因），交给命令提示
+      }
+    }
+  }
+  return runCli(args);
+}
+
+// ---------------------------------------------------------------------------
 // TextEdit JSON → VSCode WorkspaceEdit
 // ---------------------------------------------------------------------------
 
@@ -348,7 +445,7 @@ async function inject(withFriend: boolean): Promise<void> {
     const tmpl = (vscode.workspace.getConfiguration('logcommenter')
       .get<string>('template', '') || '').trim();
     if (tmpl) args.push('--template', tmpl);
-    const { stdout, stderr } = await runCli(args);
+    const { stdout, stderr } = await runOperation(args);
     // 降级提示（CLI 的 warning：如编译参数缺失，已产出模板日志）
     const warn = stderr.trim();
     if (warn) {
@@ -380,7 +477,7 @@ async function comment(): Promise<void> {
       '--marker', marker,
       '--compile-commands', cc
     ];
-    const { stdout, stderr } = await runCli(args);
+    const { stdout, stderr } = await runOperation(args);
     const warn = stderr.trim();
     if (warn) {
       channel?.appendLine('[warn] ' + warn);
@@ -427,7 +524,7 @@ async function strip(target?: vscode.Uri): Promise<void> {
     if (ok !== '继续') return;
   }
   try {
-    const { stdout } = await runCli(['--strip', '--file', file]);
+    const { stdout } = await runOperation(['--strip', '--file', file]);
     const groups = normalizeGroups(stdout);
     const { ok: applied, count } = await applyEdits(groups);
     if (!applied) return void vscode.window.showErrorMessage('LogCommenter: applyEdit 失败');

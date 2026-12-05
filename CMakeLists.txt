@@ -77,6 +77,10 @@ if(LOGCOMMENTER_BUILD_AST)
   target_link_libraries(logcommenter_engine PUBLIC logcommenter_core
     clangTooling clangASTMatchers clangRewrite clangFrontend clangDriver
     clangSerialization clangAST clangBasic clangLex)
+  # AST 缓存成本估算（GetProcessMemoryInfo）需要 psapi
+  if(WIN32)
+    target_link_libraries(logcommenter_engine PUBLIC psapi)
+  endif()
 
   add_executable(logcommenter src/main.cpp)
   target_link_libraries(logcommenter PRIVATE logcommenter_engine logcommenter_core)

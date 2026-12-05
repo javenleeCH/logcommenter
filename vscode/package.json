@@ -1,7 +1,7 @@
 {
   "name": "logcommenter",
   "displayName": "LogCommenter",
-  "description": "C++ 源码日志工具：右键一键注释日志 / 注入类型感知观测日志（基于 Clang/LibTooling，短生命周期 CLI）",
+  "description": "C++ 源码日志工具：右键一键注释日志 / 注入类型感知观测日志（基于 Clang/LibTooling，MCP 常驻加速 + 短生命周期 CLI 自动回退）",
   "version": "0.3.0",
   "publisher": "javenleeCH",
   "license": "MIT",
@@ -94,13 +94,18 @@
           "type": "string",
           "default": "",
           "description": "「注入观测日志」自定义模板（对应 CLI --template）：{var}/{expr}/{type} 占位符，如 std::cerr << \"[obs] {var}=\" << {expr} << std::endl; 或 SPDLOG_INFO(\"[obs] {var}={}\", {expr});。应保留 \"[obs] 前缀（移除观测日志按此约定识别）；留空用内置 std::cout 形式"
+        },
+        "logcommenter.useMcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "常驻服务模式（MCP）：后台保持 logcommenter --mcp 进程，索引与探查过文件的 AST 缓存常驻，重复观测免重解析（实测 0.92s→0.026s）；旧版 CLI 不支持 --mcp 或服务失败时自动回退短生命周期 CLI，行为不变"
         }
       }
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/protocol.test.js",
+    "test": "npm run build && node --test dist/test/*.test.js",
     "package": "vsce package --no-dependencies",
     "publish:vsmp": "vsce publish --no-dependencies"
   },

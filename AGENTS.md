@@ -26,9 +26,20 @@
   `--inject --var cfg`，compile-commands 用 `build/unix-default/compile_commands.json`。
 - 只改 `logengine`（纯逻辑）时用 `-DLOGCOMMENTER_BUILD_AST=OFF` 可跳过 LLVM。
 - VSCode 插件薄壳（`vscode/`，TypeScript）：`cd vscode && npm install && npm test`
-  （tsc → `dist/`，`node --test dist/test/protocol.test.js`；CI `plugin` job）。
-  `src/extension.ts` 只做选区→CLI→applyEdit；`src/protocol.ts` 是协议层（字节列↔UTF-16
-  换算 + JSON 归一），不依赖 vscode，改协议/换算必跑单测。CLI 路径解析规则：配置绝对路径
+  （tsc → `dist/`，`node --test dist/test/*.test.js`；CI `plugin` job）。
+  **glob 不可换成目录参数**：Node≥21 的 `node --test <目录>` 不再扫描目录
+  （MODULE_NOT_FOUND）；CI Node 20 由 sh 展开 glob，Windows Node≥21 原生支持。
+  `src/extension.ts` 只做选区→引擎→applyEdit；`src/protocol.ts` 是协议层（字节列↔UTF-16
+  换算 + JSON 归一），`src/mcp.ts` 是 MCP stdio 客户端（行分帧/id 路由/超时/死亡处理，
+  纯逻辑可单测），均不依赖 vscode，改协议/换算必跑单测。
+  **插件 MCP 优先**（`logcommenter.useMcp` 默认 true）：命令统一走 runOperation，
+  CLI args 经 cliArgsToToolCall 换算 tools/call；回退策略——旧版 CLI（握手前早退 +
+  stderr 含 unknown option）本会话永久回退；崩溃/超时/协议错误本次回退 CLI，
+  连续 3 次永久回退；工具级 isError 与 CLI 同因直接提示不重复执行；超时自杀进程
+  下次重建（服务端单线程，超时后状态可能失步）；deactivate 必须 dispose 子进程。
+  集成冒烟（可选）：设 `LOGCOMMENTER_TEST_CLI/_SRC/_CC` 指向真实产物后跑
+  `node --test dist/test/mcp.test.js`（握手/inject/缓存命中/dispose）。
+  CLI 路径解析规则：配置绝对路径
   直接用；相对路径按 workspace 根解析；留空优先已自动下载的 CLI（globalStorage/cli），
   其次 PATH（Windows 裸名 `logcommenter.exe`）；ENOENT 时自动从 release latest 下载
   平台 zip 解压后重试一次（Windows 必须 PowerShell Expand-Archive——release zip 由
@@ -41,14 +52,19 @@
   显式 opt-in 的服务模式（见下），CLI 形态与进程生命周期不变。
 - `--mcp`（MCP stdio 服务模式，省 parse+match）：JSON-RPC 2.0 按行分帧，stdout 只承载
   协议消息（日志/计时走 stderr）；三个 tool inject/comment/strip 参数镜像 CLI，返回同一
-  TextEdit JSON。会话常驻 compile_commands 索引 + 探查过 TU 的 ASTUnit 缓存（LRU，
-  默认 8，`LOGC_AST_CACHE_MAX` 可调，0=禁用）；缓存键 = 文件绝对路径 + 清洗后编译参数
+  TextEdit JSON；resources/list、prompts/list 应答空清单（客户端探测不报 method not
+  found），initialize 带 instructions。会话常驻 compile_commands 索引 + 探查过 TU 的
+  ASTUnit 缓存（LRU，默认 8，`LOGC_AST_CACHE_MAX` 可调，0=禁用）；**内存预算
+  `LOGC_AST_CACHE_MB`（默认 2048，0=不限）**：成本=解析前后 RSS 差（启发式），
+  超条数/预算从 LRU 尾驱逐，至少保留当前 TU。缓存键 = 文件绝对路径 + 清洗后编译参数
   哈希 + 主文件 mtime/size，任一变化即重建（clang 无增量 Sema，与 clangd 同模型）。
   命中只重跑 matcher（setupMatchers/finalizeEdits 与 CLI 的 EngineAction 共用，输出
   字节级一致）；ASTUnit 构建失败回退 ClangTool 路径。inject 支持多目标 vars[]/
   positions[]（positions 优先）单趟产出；CLI 单 --var/--position 由 parseArgs 同步进
-  集合，引擎统一按集合匹配。实现 src/clang/mcp_server.{h,cpp} + ops.{h,cpp}（comment
-  批量/strip 与 CLI 共用）+ logengine/json.{h,cpp}（协议 JSON，纯逻辑有单测）。
+  集合，引擎统一按集合匹配。**索引/条目/PCH 决策/单条 db 只有一份 prepareEngine**
+  （CLI 与会话共用，EnginePrep RAII 清理 tmpDb）——改取参/降级/PCH 逻辑只改这一处。
+  实现 src/clang/mcp_server.{h,cpp} + ops.{h,cpp}（comment 批量/strip 与 CLI 共用）
+  + logengine/json.{h,cpp}（协议 JSON，纯逻辑有单测）。
   回归：tools/e2e_mcp.py（CI ast job 双平台：协议/缓存命中省时/多目标/write+strip
   闭环/错误协议）。改会话路径后必跑 e2e_mcp + e2e_apply_check + e2e_bgroup。
 - CLI 默认只输出 1-based JSON TextEdit、不回写文件；落地与否由调用方 applyEdit 决定。
@@ -60,9 +76,15 @@
   约定整行删除（含被注释的观测行与引擎自动补的 include；friend 声明/定义不动），
   无需 compile_commands，支持目录批量；实现 `src/logengine/strip.{h,cpp}`
   （纯逻辑，BOM 由调用方剥离）。末行无换行时从上一行行尾删起不留空尾行。
+  **同行尾随代码**：观测语句后还有真实代码（注入点落在同行代码之前，代码被
+  带到观测行）时改为**连接删除**——删"上一行行尾→观测语句结束"（obsStmtEnd
+  跟踪字面量/括号深度/注释找深度 0 的 ';'，容器 IIFE 内层 ';' 不误判），
+  尾随代码拼回上一行，字节级还原仍成立；被注释掉的观测行/自动 include 行
+  找不到语句结束，保持整行删除。
   自定义模板必须保留 `"[obs]` 前缀否则 strip 不识别。**strip 是文本约定：
   注释/文档行里字面提到这两个标记也会被删**——写 fixture 注释避开字面标记。
-  回归：e2e_bgroup M 组（inject→strip 字节级还原 + 幂等）。
+  回归：e2e_bgroup M 组（inject→strip 字节级还原 + 幂等，fixture 含行尾注释
+  与同行声明）+ test_strip 连接删除/IIFE/CRLF 用例。
 - 自动补头文件（skia 真实工程 P0）：观测行用 std::cout/cerr/clog/ostream 而
   主文件缺 `<iostream>` 时，EndSourceFileAction 扫描主文件 edit 文本触发
   `addHeaderInclude`（与容器 `<sstream>` 同一机制），补
@@ -193,6 +215,8 @@
      delete 旧 owned client——传静态/栈对象会被 delete，堆损坏（0xC0000374）。
      错误判定不受影响：CaptureDiagsKind::All 把诊断存进 ASTUnit，
      hasErrorOccurred 照常工作。
+  3. engine_clang.cpp 引 windows.h（RSS 估算用 psapi）必须先定义 NOMINMAX——
+     min/max 宏会破坏 LLVM 头（numeric_limits::max() 编译错误 C2589）。
 - 想单步进入 LLVM/Clang 库内部：`./build.sh debug`（或手动下载 `.toolchain-debug` 并以
   `unix-default-debug` / `windows-msvc-debug` preset 以 Debug 编译）。普通断点只在自己代码里时，release 版即可。
 - debug asset 内附带完整 LLVM 源码树 `.toolchain-debug/llvm-src`（调试符号记录的是编译机
@@ -227,8 +251,8 @@
   （`skipTrailingCommentAndSpace`：跳过行尾空白/注释，插到换行符之前）——
   行尾注释/空白留在原声明行，观测行不带走它们，strip 才能字节级还原
   （行尾注释曾被带到观测行上随 strip 丢失，已修；块注释可跨行跳到 `*/` 后；
-  后面是真实代码（同行人另一条语句）时保持旧插入点，同行后续代码被带走
-  属既有限制，罕见）。for/if/switch/while 头部声明插到复合语句体开头，
+  后面是真实代码（同行另一条语句）时保持旧插入点，被带走的同行代码由
+  strip 连接删除拼回，闭环仍字节级还原）。for/if/switch/while 头部声明插到复合语句体开头，
   体无大括号则放弃。TextEdit 语义：纯插入在 (line,col) 字符之前
   （1-based，col=行长+1 为行尾）。**改插入逻辑后必须跑 `tools/e2e_apply_check.py`**
   （应用 edit 后源码仍可解析 + 幂等）——CI 只 grep JSON 文本时，插入点落在 token

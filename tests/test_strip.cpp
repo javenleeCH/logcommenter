@@ -109,3 +109,71 @@ TEST_CASE(strip_write_crlf_preserved) {
   EXPECT_EQ_STR(readRaw(p), "int a;\r\nint b;\r\n");
   std::remove(p.c_str());
 }
+
+// ---- 同行尾随代码：连接删除（删"上一行行尾→观测语句结束"），代码拼回 ----
+
+TEST_CASE(strip_trailing_code_joined) {
+  // 注入形态：int x; 与 int y; 原在同一行，观测行带走了 int y;
+  std::string p = "strip_test_trailing.cpp";
+  std::string injected =
+      "int main() {\n"
+      "  int x;\n"
+      "  std::cout << \"[obs] x=\" << x << std::endl; int y;\n"
+      "}\n";
+  auto es = stripObsEdits(injected);
+  EXPECT_EQ(static_cast<int>(es.size()), 1);
+  EXPECT_EQ(es[0].start.line, 2);
+  EXPECT_EQ(es[0].start.col, 9);  // "  int x;" 长 8 → 行尾 col 9
+  EXPECT_EQ(es[0].end.line, 3);
+  EXPECT_TRUE(es[0].text.empty());
+  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  auto r = applyEditsToFiles(p, es);
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int main() {\n  int x; int y;\n}\n");
+  EXPECT_TRUE(stripObsEdits(readRaw(p)).empty());  // 幂等
+  std::remove(p.c_str());
+}
+
+TEST_CASE(strip_trailing_code_iife_depth) {
+  // 容器 IIFE 内层 ';' 在花括号内（深度>0），语句结束必须是 endl 后的 ';'
+  std::string p = "strip_test_iife.cpp";
+  std::string injected =
+      "int main() {\n"
+      "  int x;\n"
+      "  std::cout << \"[obs] v=\" << [&]{ std::ostringstream os; os << 1; "
+      "return os.str(); }() << std::endl; int y;\n"
+      "}\n";
+  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  auto r = applyEditsToFiles(p, stripObsEdits(injected));
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int main() {\n  int x; int y;\n}\n");
+  std::remove(p.c_str());
+}
+
+TEST_CASE(strip_trailing_code_crlf_and_eof) {
+  // CRLF 保持 + 末行无换行形态。注入形态对应原文件 "int a; int b;"（同行），
+  // 连接删除后还原为同行形态
+  std::string p = "strip_test_trailing_crlf.cpp";
+  std::string injected =
+      "int a;\r\nstd::cout << \"[obs] a=\" << a; int b;\r\n";
+  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  auto r = applyEditsToFiles(p, stripObsEdits(injected));
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int a; int b;\r\n");
+  std::remove(p.c_str());
+  // 末行无换行：尾随代码留在末行
+  auto es = stripObsEdits("int a;\nstd::cout << \"[obs] a=\" << a; int b;");
+  EXPECT_EQ(static_cast<int>(es.size()), 1);
+  EXPECT_EQ(es[0].start.line, 1);
+  EXPECT_EQ(es[0].end.line, 2);
+}
+
+TEST_CASE(strip_commented_obs_with_code_whole_line) {
+  // 被注释掉的观测行：找不到语句结束（行注释），保持整行删除旧语义
+  auto es = stripObsEdits("// std::cout << \"[obs] x=\" << x; int y;\nint z;\n");
+  EXPECT_EQ(static_cast<int>(es.size()), 1);
+  EXPECT_EQ(es[0].start.line, 1);
+  EXPECT_EQ(es[0].start.col, 1);
+  EXPECT_EQ(es[0].end.line, 2);
+  EXPECT_EQ(es[0].end.col, 1);
+}

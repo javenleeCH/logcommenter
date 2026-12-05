@@ -270,6 +270,11 @@ int runMcpServer(const std::string &exePath) {
       info.set("name", JsonValue::of("logcommenter"));
       info.set("version", JsonValue::of(kServerVersion));
       r.set("serverInfo", std::move(info));
+      r.set("instructions", JsonValue::of(
+          "C++ 观测日志工具：inject 注入类型感知日志（返回 1-based TextEdit "
+          "JSON，write=true 落盘），comment 注释标记日志，strip 整行移除观测。"
+          "inject/comment 需要 compile_commands.json；同一文件未修改时重复"
+          "调用命中 AST 缓存（毫秒级）。多目标用 vars[]/positions[] 单趟产出。"));
       sendResult(id, std::move(r));
     } else if (m == "notifications/initialized" ||
                m == "notifications/cancelled") {
@@ -278,6 +283,15 @@ int runMcpServer(const std::string &exePath) {
       sendResult(id, JsonValue::object());
     } else if (m == "tools/list") {
       sendResult(id, toolsList());
+    } else if (m == "resources/list") {
+      // 无资源能力：空清单应答（部分客户端会探测，避免 method not found）
+      JsonValue r = JsonValue::object();
+      r.set("resources", JsonValue::array());
+      sendResult(id, std::move(r));
+    } else if (m == "prompts/list") {
+      JsonValue r = JsonValue::object();
+      r.set("prompts", JsonValue::array());
+      sendResult(id, std::move(r));
     } else if (m == "tools/call") {
       const JsonValue *name = p.find("name");
       if (!name || !name->isString()) {

@@ -11,7 +11,7 @@
 
 1. **`--comment`**：把源码中带标记（默认 `pengtest`，`--marker` 自定义）的日志语句（函数调用 + `cout/cerr/clog` 流）自动注释掉——是注释不是删除，可逆。`--file` 传目录时递归批量处理。
 2. **`--inject`**：对选中变量注入一行观测日志，自动生成类型感知的打印表达式；`--template` 可自定义日志形式（spdlog/printf/cerr 等，`{var}/{expr}/{type}` 占位符）。
-3. **`--strip`**：按 `"[obs]` 标记约定**整行移除**注入的观测日志（含被注释掉的观测行），纯文本、无需 compile_commands，支持目录批量——与 `--inject` 构成"加观测 → 撤观测"闭环，strip 后字节级还原。
+3. **`--strip`**：按 `"[obs]` 标记约定**整行移除**注入的观测日志（含被注释掉的观测行），纯文本、无需 compile_commands，支持目录批量——与 `--inject` 构成"加观测 → 撤观测"闭环，strip 后字节级还原。观测行带走的同行代码（注入点落在同行后续语句之前）会被**连接删除**拼回原行，行尾注释/空白留在原声明行——闭环对真实代码形态（行尾注释、同行多语句）同样成立。
 
 关键设计：**CLI 默认只做纯分析、输出 JSON TextEdit，不回写文件**。要不要落地由调用方（VSCode 插件薄壳 / 脚本）用 `applyEdit` 决定——分析工具与编辑器解耦。显式传 `--write` 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与 applyEdit 一致。
 
@@ -128,13 +128,19 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
   （positions 优先），一次引擎执行产出全部 edit——CLI 形态每个变量要起一次进程。
 - **AST 缓存（LRU）**：键 = 文件绝对路径 + 清洗后编译参数哈希 + 主文件 mtime/size，
   任一变化即重建（clang 无增量 Sema，文件改后必须重 parse，与 clangd 同模型）；
-  容量默认 8 个 TU，`LOGC_AST_CACHE_MAX` 可调（0 = 禁用）。索引同样常驻
+  容量默认 8 个 TU，`LOGC_AST_CACHE_MAX` 可调（0 = 禁用）；**内存预算
+  `LOGC_AST_CACHE_MB`（默认 2048，0 = 不限）**——成本按解析前后 RSS 差估算，
+  超预算从 LRU 尾驱逐，重模板大工程不会内存失控。索引同样常驻
   （mtime+size 双检失效）。只持有探查过的文件，不做后台任务。
 - **实测**（sample.cpp，Windows 本机）：冷调用 0.92s → 缓存命中 **0.026s**（~35×）；
   重模板 TU 上收益随 parse 耗时线性放大（8s 级 TU 命中后只剩 matcher 的毫秒级）。
 - **CLI 形态不变**：不传 `--mcp` 仍是短生命周期进程（起→解析→返回→退出），
   服务模式是调用方显式 opt-in；ASTUnit 构建失败自动回退与 CLI 完全一致的
   ClangTool 路径。回归：`tools/e2e_mcp.py`（CI ast job 双平台）。
+- **VSCode 插件已接入**（`logcommenter.useMcp` 默认开）：插件后台保持一个
+  `--mcp` 服务进程，右键注入/注释/移除直接走 tools/call，重复观测同一文件
+  命中 AST 缓存；旧版 CLI 不支持 `--mcp`、进程崩溃或超时时自动回退短生命周期
+  CLI（行为与旧版完全一致），deactivate 时杀掉子进程。
 
 接入示例（MCP 客户端配置）：
 
@@ -195,7 +201,7 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：97 cases / 300 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、edit 落盘（file_apply，含区间删除）、strip、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。
+- **单测**（`logcommenter_tests`）：101 cases / 320 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、edit 落盘（file_apply，含区间删除）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
   - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）；双平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / 多目标单趟 / write+strip 闭环 / 错误协议）。
@@ -239,6 +245,6 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 演进方向
 
-- **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志"/"移除观测日志"（文件/目录）→ `child_process` 调 CLI → `applyEdit`；`logcommenter.template` 配置自定义观测模板；CLI 缺失时自动从 release 下载。
+- **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志"/"移除观测日志"（文件/目录）→ 引擎调用 → `applyEdit`；**MCP 常驻优先**（`logcommenter.useMcp` 默认开，AST 缓存加速重复观测，旧版 CLI/失败自动回退短生命周期 CLI）；`logcommenter.template` 配置自定义观测模板；CLI 缺失时自动从 release 下载。
 - **私有成员观测**：`--friend` 已实现：类内注入 `friend operator<<` 声明，非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`）。局限：定义只写在当前主文件，其他 TU 只见到类内声明；跨 TU 使用该 `operator<<` 需把当前 TU 一起链接，否则缺定义。
 - **容器/成员级语义观测**：已实现 STL 容器内容打印（AST 类型分类，`src/clang/type_format.*`）；friend 注入的成员打印同样走 AST 分类。剩余方向：自定义类型的成员级展开（当前无 `operator<<` 的对象回退地址）、容器元素的 `operator<<` 实查（当前元素只做 AST 分类）。

@@ -22,6 +22,7 @@ cc_applied = applied + ".cc.json"
 
 def run(args):
     r = subprocess.run([exe] + args, capture_output=True, text=True,
+                       encoding="utf-8",
                        env=dict(os.environ, LOGC_DISABLE_PCH="1"))
     if r.returncode != 0:
         sys.exit("FAIL: %s\n%s" % (args, r.stderr))

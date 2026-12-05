@@ -118,6 +118,11 @@ def main():
     for t in tools:
         if "inputSchema" not in t:
             fail("tool %s missing inputSchema" % t["name"])
+    # 协议完整性：resources/prompts 探测应答空清单（不报 method not found）
+    if c.request("resources/list")["result"].get("resources") != []:
+        fail("resources/list should be empty array")
+    if c.request("prompts/list")["result"].get("prompts") != []:
+        fail("prompts/list should be empty array")
     print("P1 initialize/tools-list OK")
 
     # P2 AST 缓存：同文件同参数第二次调用必须命中且输出一致
@@ -137,7 +142,9 @@ def main():
     if not hits:
         fail("no ast-cache-hit timing marker; stderr:\n" +
              "\n".join(c.stderr_lines))
-    if t2 > t1:
+    if t2 > t1 and t2 > 0.2:
+        # 命中必须省时；<200ms 的绝对快路径容忍 CI 计时抖动（缓存命中证据
+        # 以 ast-cache-hit 标记为准，上面已断言）
         fail("cache hit not faster: cold %.3fs vs hit %.3fs" % (t1, t2))
     print("P2 ast-cache-hit OK (cold %.3fs -> hit %.3fs)" % (t1, t2))
 

@@ -37,7 +37,7 @@ def fail(msg):
 
 
 def run(exe, args):
-    r = subprocess.run([exe] + args, capture_output=True, text=True,
+    r = subprocess.run([exe] + args, capture_output=True, text=True, encoding="utf-8",
                        env=dict(os.environ, LOGC_DISABLE_PCH="1"))
     if r.returncode != 0:
         fail("%s\n%s" % (args, r.stderr))
@@ -134,7 +134,7 @@ def main():
     if not cc:
         fail("clang++ not found; cannot verify applied copy compiles")
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
-                        applied], capture_output=True, text=True)
+                        applied], capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         fail("applied copy does not compile:\n%s\n%s" % (r.stdout, r.stderr))
 
@@ -204,7 +204,7 @@ def main():
     #    裸解析产出完全一致的 JSON（等价性），且缓存目录只留当前哈希。
     r = subprocess.run([exe, "--logc-internal-pch", "--file", noise_src,
                         "--compile-commands", cc_noise],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         fail("pch build failed: %s" % r.stderr)
     pch_root = cc_noise + ".logc-pch"
@@ -215,7 +215,7 @@ def main():
              os.path.isdir(pch_root) else "no pch dir")
     rw = subprocess.run([exe, "--inject", "--file", noise_src, "--var",
                          "imageCount", "--compile-commands", cc_noise],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, encoding="utf-8")
     if rw.returncode != 0:
         fail("pch warm run failed: %s" % rw.stderr)
     d_warm = json.loads(rw.stdout)
@@ -232,7 +232,7 @@ def main():
                     "command": "clang++ -std=c++17 -fsyntax-only %s" % hdr}], f)
     r = subprocess.run([exe, "--inject", "--file", src, "--var", "g",
                         "--compile-commands", cc_missing],
-                       capture_output=True, text=True,
+                       capture_output=True, text=True, encoding="utf-8",
                        env=dict(os.environ, LOGC_DISABLE_PCH="1"))
     if r.returncode != 0:
         fail("missing compile entry must degrade, not fail: %s" % r.stderr)
@@ -279,7 +279,7 @@ def main():
         with open(applied_c, "w", encoding="utf-8") as f:
             f.write(content)
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
-                        applied_c], capture_output=True, text=True)
+                        applied_c], capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         fail("container applied copy does not compile:\n%s\n%s" %
              (r.stdout, r.stderr))
@@ -354,12 +354,14 @@ def main():
     # M) --strip 闭环：注入 → strip 后字节级还原原文件；无需 compile_commands；
     #    重复 strip 幂等；目录形态输出跨文件数组且干净文件不受影响。
     ssrc = os.path.join(e2e_dir, "strip_sample.cpp")
-    # total 行带行尾注释：插入点必须行尾收敛（注释留在原行），
-    # 否则 strip 整行删除会带走原注释，字节级还原失败
+    # total 行带行尾注释：插入点必须行尾收敛（注释留在原行）；
+    # pair/keep 同行声明：注入 pair 后观测行带走 keep 声明，strip 必须
+    # 连接删除（代码拼回原行）——两者都服务于字节级还原
     orig_bytes = ("#include <iostream>\n"
                   "int main() {\n"
                   "  int total = 42;  // keep-me\n"
                   "  double rate = 0.5;\n"
+                  "  int pair = 7; int keep = 8;\n"
                   "  return 0;\n"
                   "}\n").encode("utf-8")
     with open(ssrc, "wb") as f:
@@ -374,7 +376,7 @@ def main():
     with open(cc_sa, "w", encoding="utf-8") as f:
         json.dump([{"file": sapplied, "directory": e2e_dir,
                     "command": "clang++ -std=c++17 -fsyntax-only %s" % sapplied}], f)
-    for var in ("total", "rate"):
+    for var in ("total", "rate", "pair"):
         run(exe, ["--inject", "--file", sapplied, "--var", var, "--write",
                   "--compile-commands", cc_sa])
     if b"[obs]" not in open(sapplied, "rb").read():
@@ -448,7 +450,7 @@ def main():
     run(exe, ["--inject", "--file", napplied, "--var", "total",
               "--template", tmpl, "--write", "--compile-commands", cc_na])
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", napplied],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         fail("template applied copy does not compile:\n%s" % r.stderr)
     d = run(exe, ["--inject", "--file", napplied, "--var", "total",
@@ -484,7 +486,7 @@ def main():
     with open(oapplied, "w", encoding="utf-8", newline="") as f:
         f.write(content)
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", oapplied],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         fail("noiostream applied copy does not compile:\n%s" % r.stderr)
     cc_oa = os.path.join(e2e_dir, "cc_noiostream_applied.json")

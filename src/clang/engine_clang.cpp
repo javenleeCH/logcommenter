@@ -16,8 +16,16 @@
 
 #ifdef _WIN32
 #include <process.h>  // _getpid
+#ifndef NOMINMAX
+#define NOMINMAX  // windows.h 的 min/max 宏会破坏 LLVM 头（numeric_limits::max()）
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>    // GetProcessMemoryInfo（AST 缓存成本估算）
 #else
-#include <unistd.h>   // getpid
+#include <unistd.h>   // getpid / sysconf
 #endif
 
 #include <filesystem>
@@ -1426,6 +1434,99 @@ bool fallbackMulti(const CliArgs &args, std::vector<TextEdit> *edits,
   return anyOk;
 }
 
+// ---- CLI / 会话共用准备：索引 → 条目 → PCH 决策 → 单条 db ----
+// idx 由调用方持有（CLI 局部 / 会话常驻），失效与重建逻辑只此一份。
+// 失败返回 false（err 承载）；prep->found=false 表示条目缺失，调用方走
+// fallbackMulti（warn 已置）。tmpDb 由 EnginePrep 析构清理（RAII）。
+struct EnginePrep {
+  bool found = false;
+  std::string rd;  // resource-dir
+  PchPaths pcp;
+  bool usePch = false;
+  std::string tmpDb;
+  std::unique_ptr<CompilationDatabase> db;
+  ~EnginePrep() {
+    if (!tmpDb.empty()) std::remove(tmpDb.c_str());
+  }
+};
+
+bool prepareEngine(CompileIndex &idx, const CliArgs &args,
+                   const std::string &compileJson, const std::string &exePath,
+                   EnginePrep *prep, std::string *err, std::string *warn) {
+  namespace fs = std::filesystem;
+  std::string cache = compileJson + ".logc-idx";
+  if (idx.size() == 0 || idx.isStale()) {
+    if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
+      if (!idx.build(compileJson, err)) return false;
+      idx.saveCache(cache);
+    }
+  }
+  if (g_timer) g_timer->mark("index");
+  std::string entry;
+  prep->found = idx.readEntry(args.file, &entry);
+  if (g_timer) g_timer->mark("lookup");
+  if (!prep->found) {
+    // 规划 §6.1：编译参数缺失不报错退出，降级为模板日志并提示
+    if (warn) {
+      *warn = "file not found in compile_commands: " + args.file +
+              "；已降级为模板日志（未做 AST 解析）";
+      if (args.friend_ && args.action == Action::kInject)
+        *warn += "；--friend 需要 AST，已忽略";
+    }
+    return true;
+  }
+  // PCH 决策：缓存命中本次即加速；未命中且无失败/构建中标记 → 后台 detach
+  // 构建，下次命中。LOGC_DISABLE_PCH=1 整体跳过（测试隔离）。
+  prep->rd = findResourceDir(exePath, err);
+  if (!std::getenv("LOGC_DISABLE_PCH")) {
+    std::string preamble = extractPreamble(readAllBytes(args.file));
+    if (!preamble.empty()) {
+      prep->pcp = pchPathsFor(compileJson, entry, prep->rd, preamble);
+      std::error_code ec;
+      if (fs::exists(prep->pcp.pch, ec)) {
+        prep->usePch = true;
+      } else if (!fs::exists(prep->pcp.errorMarker, ec) &&
+                 !pchBuildInFlight(prep->pcp)) {
+        spawnDetachedPchBuild(exePath, args, compileJson);
+      }
+    }
+  }
+  if (g_timer) g_timer->mark("pch-decide");
+  prep->tmpDb = writeSingleEntryDb(entry);
+  if (prep->tmpDb.empty()) {
+    if (err) *err = "cannot create temp compile db";
+    return false;
+  }
+  std::string loadErr;
+  prep->db = JSONCompilationDatabase::loadFromFile(
+      prep->tmpDb, loadErr, JSONCommandLineSyntax::AutoDetect);
+  if (!prep->db) {
+    if (err) *err = "bad compile db: " + loadErr;
+    return false;
+  }
+  if (g_timer) g_timer->mark("db-setup");
+  return true;
+}
+
+// 当前进程 RSS（字节）：AST 缓存成本估算用（启发式——含分配器噪声，
+// 释放后 RSS 未必回落，预算按各 TU 解析成本之和累计）。失败返回 0
+// （macOS 无 /proc：预算退化为不生效，条数上限仍有效）。
+size_t processRssBytes() {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+    return static_cast<size_t>(pmc.WorkingSetSize);
+  return 0;
+#else
+  std::ifstream f("/proc/self/statm");
+  long long total = 0, resident = 0;
+  if (f >> total >> resident)
+    return static_cast<size_t>(resident) *
+           static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  return 0;
+#endif
+}
+
 }  // namespace
 
 // ---------------- MCP 服务会话：索引常驻 + AST 缓存（LRU） ----------------
@@ -1442,9 +1543,15 @@ struct EngineSession {
     long long size = -1;
     IntrusiveRefCntPtr<DiagnosticsEngine> diags;  // 生命周期须长于 unit
     std::unique_ptr<ASTUnit> unit;
+    size_t costBytes = 0;  // 解析前后 RSS 差（启发式成本）
   };
   std::list<CachedAst> lru;  // front = 最近使用
   size_t cap = 8;            // LOGC_AST_CACHE_MAX 可覆盖（0 = 禁用 AST 缓存）
+  // 内存预算（LOGC_AST_CACHE_MB，0 = 不限）：重模板 TU 单个可达数百 MB，
+  // 只限条数不限内存会在大工程上失控。超预算从 LRU 尾驱逐，至少保留当前
+  // 一个（刚解析的 TU 不能立刻丢）。
+  size_t budgetBytes = 2048ull * 1024 * 1024;
+  size_t usedBytes = 0;
 };
 
 EngineSession *createEngineSession() {
@@ -1452,6 +1559,10 @@ EngineSession *createEngineSession() {
   if (const char *e = std::getenv("LOGC_AST_CACHE_MAX")) {
     long v = std::strtol(e, nullptr, 10);
     if (v >= 0) s->cap = static_cast<size_t>(v);
+  }
+  if (const char *e = std::getenv("LOGC_AST_CACHE_MB")) {
+    long v = std::strtol(e, nullptr, 10);
+    if (v >= 0) s->budgetBytes = static_cast<size_t>(v) * 1024 * 1024;
   }
   return s;
 }
@@ -1483,72 +1594,23 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
   }
   PhaseTimer tm;
   g_timer = &tm;
-  // 常驻索引：mtime+size 双检失效（与 CLI 同一套 loadCache/build 逻辑）。
+  // 常驻索引 + 条目 + PCH 决策 + 单条 db：与 CLI 同一 prepareEngine。
   std::string dbKey = fs::absolute(compileJson).generic_string();
-  CompileIndex &idx = S.indexes[dbKey];
-  std::string cache = compileJson + ".logc-idx";
-  if (idx.size() == 0 || idx.isStale()) {
-    if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
-      if (!idx.build(compileJson, err)) {
-        g_timer = nullptr;
-        return false;
-      }
-      idx.saveCache(cache);
-    }
+  EnginePrep prep;
+  if (!prepareEngine(S.indexes[dbKey], args, compileJson, exePath, &prep, err,
+                     warn)) {
+    g_timer = nullptr;
+    return false;
   }
-  tm.mark("index");
-  std::string entry;
-  bool found = idx.readEntry(args.file, &entry);
-  tm.mark("lookup");
-  if (!found) {
-    if (warn) {
-      *warn = "file not found in compile_commands: " + args.file +
-              "；已降级为模板日志（未做 AST 解析）";
-      if (args.friend_ && args.action == Action::kInject)
-        *warn += "；--friend 需要 AST，已忽略";
-    }
+  if (!prep.found) {
     bool ok = fallbackMulti(args, edits, err);
     tm.total();
     g_timer = nullptr;
     return ok;
   }
-  // PCH 决策（与 CLI 一致）
-  std::string rd = findResourceDir(exePath, err);
-  PchPaths pcp;
-  bool usePch = false;
-  if (!std::getenv("LOGC_DISABLE_PCH")) {
-    std::string preamble = extractPreamble(readAllBytes(args.file));
-    if (!preamble.empty()) {
-      pcp = pchPathsFor(compileJson, entry, rd, preamble);
-      std::error_code ec;
-      if (fs::exists(pcp.pch, ec)) {
-        usePch = true;
-      } else if (!fs::exists(pcp.errorMarker, ec) && !pchBuildInFlight(pcp)) {
-        spawnDetachedPchBuild(exePath, args, compileJson);
-      }
-    }
-  }
-  tm.mark("pch-decide");
-  // 编译参数：单条 db → getCompileCommands → sanitize（复现 ClangTool 管线）。
-  std::string tmpDb = writeSingleEntryDb(entry);
-  if (tmpDb.empty()) {
-    if (err) *err = "cannot create temp compile db";
-    g_timer = nullptr;
-    return false;
-  }
-  std::string loadErr;
-  std::unique_ptr<CompilationDatabase> db =
-      JSONCompilationDatabase::loadFromFile(tmpDb, loadErr,
-                                            JSONCommandLineSyntax::AutoDetect);
-  if (!db) {
-    std::remove(tmpDb.c_str());
-    if (err) *err = "bad compile db: " + loadErr;
-    g_timer = nullptr;
-    return false;
-  }
   std::vector<std::string> sources = {args.file};
-  std::vector<CompileCommand> cmds = db->getCompileCommands(args.file);
-  tm.mark("db-setup");
+  // 编译参数：单条 db → getCompileCommands → sanitize（复现 ClangTool 管线）。
+  std::vector<CompileCommand> cmds = prep.db->getCompileCommands(args.file);
   // 缓存键
   std::string fileKey = fs::absolute(args.file).generic_string();
   std::error_code ec;
@@ -1558,13 +1620,13 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
   std::string argsKey;
   std::vector<std::string> argVec;
   if (!cmds.empty()) {
-    argVec = sanitizeCompileArgs(cmds[0].CommandLine, args.file, rd, "");
+    argVec = sanitizeCompileArgs(cmds[0].CommandLine, args.file, prep.rd, "");
     std::string raw;
     for (const auto &a : argVec) {
       raw += a;
       raw += '\x1f';
     }
-    if (usePch) raw += pcp.pch;
+    if (prep.usePch) raw += prep.pcp.pch;
     char hk[32];
     std::snprintf(hk, sizeof hk, "%016zx", std::hash<std::string>{}(raw));
     argsKey = hk;
@@ -1578,6 +1640,7 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
         S.lru.splice(S.lru.begin(), S.lru, it);
         hit = &S.lru.front();
       } else {
+        S.usedBytes -= it->costBytes;
         S.lru.erase(it);
       }
       break;
@@ -1587,7 +1650,6 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
     matchAndFinalize(hit->unit->getASTContext(), hit->unit->getSourceManager(),
                      args, edits, err);
     tm.mark("ast-cache-hit");
-    std::remove(tmpDb.c_str());
     tm.total();
     g_timer = nullptr;
     return true;
@@ -1601,7 +1663,7 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
       av.push_back("-Xclang");
       av.push_back("-include-pch");
       av.push_back("-Xclang");
-      av.push_back(pcp.pch);
+      av.push_back(prep.pcp.pch);
     }
     if (std::getenv("LOGCOMMENTER_DEBUG")) av.push_back("-v");
     std::vector<const char *> ptrs;
@@ -1640,42 +1702,53 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
   bool pchDropped = false;
   IntrusiveRefCntPtr<DiagnosticsEngine> diags;
   std::unique_ptr<ASTUnit> unit;
+  size_t rss0 = processRssBytes();
   if (!argVec.empty()) {
-    unit = buildUnit(usePch, &diags);
-    if (!unit && usePch) {
+    unit = buildUnit(prep.usePch, &diags);
+    if (!unit && prep.usePch) {
       // PCH 与当前状态不符：弃缓存裸解析重试（与 CLI 一致）。
-      fs::remove_all(pcp.dir, ec);
+      fs::remove_all(prep.pcp.dir, ec);
       pchDropped = true;
       unit = buildUnit(false, &diags);
     }
   }
   if (unit) {
+    // 成本 = 解析前后 RSS 差（启发式）；超条数/内存预算从 LRU 尾驱逐，
+    // 至少保留当前一个（刚解析的 TU 不能立刻丢）。
+    size_t rss1 = processRssBytes();
+    size_t cost = rss1 > rss0 ? rss1 - rss0 : 0;
     EngineSession::CachedAst *cached = nullptr;
     if (S.cap > 0) {
       S.lru.push_front(EngineSession::CachedAst{
-          fileKey, argsKey, mtime, fsize, diags, std::move(unit)});
-      while (S.lru.size() > S.cap) S.lru.pop_back();
+          fileKey, argsKey, mtime, fsize, diags, std::move(unit), cost});
+      S.usedBytes += cost;
+      while (S.lru.size() > S.cap ||
+             (S.budgetBytes > 0 && S.usedBytes > S.budgetBytes &&
+              S.lru.size() > 1)) {
+        S.usedBytes -= S.lru.back().costBytes;
+        S.lru.pop_back();
+      }
       cached = &S.lru.front();
     }
     ASTUnit &u = cached ? *cached->unit : *unit;
     matchAndFinalize(u.getASTContext(), u.getSourceManager(), args, edits, err);
     tm.mark("parse+match");
-    std::remove(tmpDb.c_str());
     tm.total();
     g_timer = nullptr;
     return true;
   }
   // ASTUnit 构建失败（解析错误/invocation 失败）：回退 ClangTool 路径，
   // 诊断行为与 CLI 完全一致（含 PCH 不符重试）。
-  const bool toolPch = usePch && !pchDropped;
-  int rc = runToolOnDb(*db, sources, args, rd, pcp, toolPch, edits, err);
+  const bool toolPch = prep.usePch && !pchDropped;
+  int rc = runToolOnDb(*prep.db, sources, args, prep.rd, prep.pcp, toolPch,
+                       edits, err);
   if (rc != 0 && toolPch) {
     if (edits) edits->clear();
     if (err) err->clear();
-    fs::remove_all(pcp.dir, ec);
-    rc = runToolOnDb(*db, sources, args, rd, pcp, false, edits, err);
+    fs::remove_all(prep.pcp.dir, ec);
+    rc = runToolOnDb(*prep.db, sources, args, prep.rd, prep.pcp, false, edits,
+                     err);
   }
-  std::remove(tmpDb.c_str());
   tm.mark("teardown");
   tm.total();
   g_timer = nullptr;
@@ -1702,77 +1775,33 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
   CompileIndex idx;
   PhaseTimer tm;
   g_timer = &tm;
-  // 优先用持久化索引缓存（mtime 未变则跳过重扫 1GB）
-  std::string cache = compileJson + ".logc-idx";
-  if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
-    if (!idx.build(compileJson, err)) return false;
-    idx.saveCache(cache);
-  }
-  tm.mark("index");
-  std::string entry;
-  bool found = idx.readEntry(args.file, &entry);
-  tm.mark("lookup");
-  if (!found) {
-    // 规划 §6.1：编译参数缺失不再报错退出，降级为模板日志并提示（不中断操作）
-    if (warn) {
-      *warn = "file not found in compile_commands: " + args.file +
-              "；已降级为模板日志（未做 AST 解析）";
-      if (args.friend_ && args.action == Action::kInject)
-        *warn += "；--friend 需要 AST，已忽略";
-    }
-    return fallbackMulti(args, edits, err);
-  }
-  // ---- PCH 决策 ----
-  // 缓存命中 → 本次即加速（-Xclang -include-pch，对 cl/gcc 驱动模式通用）；
-  // 未命中且无失败标记/构建中标记 → 后台 detach 构建，下次命中。
-  // 哈希覆盖：clang 版本、resource-dir、编译参数原文、指令层 preamble。
-  // LOGC_DISABLE_PCH=1 跳过 PCH 决策（测试隔离 / 不想落缓存的场景）。
-  std::string rd = findResourceDir(exePath, err);
-  PchPaths pcp;
-  bool usePch = false;
-  if (!std::getenv("LOGC_DISABLE_PCH")) {
-    std::string preamble = extractPreamble(readAllBytes(args.file));
-    if (!preamble.empty()) {
-      namespace fs = std::filesystem;
-      pcp = pchPathsFor(compileJson, entry, rd, preamble);
-      std::error_code ec;
-      if (fs::exists(pcp.pch, ec)) {
-        usePch = true;
-      } else if (!fs::exists(pcp.errorMarker, ec) && !pchBuildInFlight(pcp)) {
-        spawnDetachedPchBuild(exePath, args, compileJson);
-      }
-    }
-  }
-  tm.mark("pch-decide");
-  std::string tmpDb = writeSingleEntryDb(entry);
-  if (tmpDb.empty()) {
-    if (err) *err = "cannot create temp compile db";
+  // 索引/条目/PCH 决策/单条 db：与会话路径同一 prepareEngine（只此一份）。
+  EnginePrep prep;
+  if (!prepareEngine(idx, args, compileJson, exePath, &prep, err, warn)) {
+    g_timer = nullptr;
     return false;
   }
-  std::string loadErr;
-  std::unique_ptr<CompilationDatabase> db =
-      JSONCompilationDatabase::loadFromFile(tmpDb, loadErr,
-                                            JSONCommandLineSyntax::AutoDetect);
-  if (!db) {
-    std::remove(tmpDb.c_str());
-    if (err) *err = "bad compile db: " + loadErr;
-    return false;
+  if (!prep.found) {
+    bool ok = fallbackMulti(args, edits, err);
+    tm.total();
+    g_timer = nullptr;
+    return ok;
   }
   std::vector<std::string> sources = {args.file};
-  tm.mark("db-setup");
   // 静态链接的 clang 无系统 resource-dir（编译期默认路径只在构建机上存在）。
   // 内置头（stddef.h 等）只从 <resource-dir>/include 查找，-isystem 对它们无效，
   // 因此 -resource-dir 必须指向直接包含 include/ 的版本目录（见 findResourceDir）。
-  int rc = runToolOnDb(*db, sources, args, rd, pcp, usePch, edits, err);
-  if (rc != 0 && usePch) {
+  int rc = runToolOnDb(*prep.db, sources, args, prep.rd, prep.pcp, prep.usePch,
+                       edits, err);
+  if (rc != 0 && prep.usePch) {
     // PCH 与当前状态不符（依赖头被改、缓存损坏）：弃缓存，裸解析重试一次。
     if (edits) edits->clear();
     if (err) err->clear();
     std::error_code ec;
-    std::filesystem::remove_all(pcp.dir, ec);
-    rc = runToolOnDb(*db, sources, args, rd, pcp, false, edits, err);
+    std::filesystem::remove_all(prep.pcp.dir, ec);
+    rc = runToolOnDb(*prep.db, sources, args, prep.rd, prep.pcp, false, edits,
+                     err);
   }
-  std::remove(tmpDb.c_str());
   tm.mark("teardown");
   tm.total();
   g_timer = nullptr;
@@ -1780,9 +1809,7 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
     *err = "clang tool failed with code " + std::to_string(rc);
   }
   return rc == 0;
-}
-
-bool buildPchCache(const CliArgs &args, const std::string &compileJson,
+}bool buildPchCache(const CliArgs &args, const std::string &compileJson,
                    const std::string &exePath, std::string *err) {
   (void)err;
   if (args.file.empty() || compileJson.empty()) return false;
