@@ -43,11 +43,19 @@
   applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、start<end
   为区间替换、CRLF/BOM 保持、多行文本按目标行尾风格真实换行），实现见
   src/logengine/file_apply.{h,cpp}。
-- `--strip`（加观测→撤观测闭环）：纯文本按行含 `"[obs]` 约定整行删除（含被注释的
-  观测行；friend 声明/定义不动），无需 compile_commands，支持目录批量；实现
-  `src/logengine/strip.{h,cpp}`（纯逻辑，BOM 由调用方剥离）。末行无换行时从上一行
-  行尾删起不留空尾行。自定义模板必须保留 `"[obs]` 前缀否则 strip 不识别。
+- `--strip`（加观测→撤观测闭环）：纯文本按行含 `"[obs]` 或 `// [obs-auto]`
+  约定整行删除（含被注释的观测行与引擎自动补的 include；friend 声明/定义不动），
+  无需 compile_commands，支持目录批量；实现 `src/logengine/strip.{h,cpp}`
+  （纯逻辑，BOM 由调用方剥离）。末行无换行时从上一行行尾删起不留空尾行。
+  自定义模板必须保留 `"[obs]` 前缀否则 strip 不识别。**strip 是文本约定：
+  注释/文档行里字面提到这两个标记也会被删**——写 fixture 注释避开字面标记。
   回归：e2e_bgroup M 组（inject→strip 字节级还原 + 幂等）。
+- 自动补头文件（skia 真实工程 P0）：观测行用 std::cout/cerr/clog/ostream 而
+  主文件缺 `<iostream>` 时，EndSourceFileAction 扫描主文件 edit 文本触发
+  `addHeaderInclude`（与容器 `<sstream>` 同一机制），补
+  `#include <iostream> // [obs-auto]`；[obs-auto] 标记供 strip 一并移除，
+  保证闭环字节级还原。自定义模板用其他库（spdlog 等）的头由用户负责。
+  回归：e2e_bgroup O 组（tests/e2e/noiostream_sample.cpp）。
 - `--template`（自定义观测日志模板）：`{var}/{expr}/{type}` 单趟替换不递归
   （`logengine/format_table::renderObsTemplate`）；不可流式时 {expr} 为地址形式；
   幂等标记 = 首个 {expr} 前的渲染前缀（换模板即换约定，旧行不再匹配属预期）；

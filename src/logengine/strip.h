@@ -1,8 +1,8 @@
 #pragma once
 // --strip：按工具观测标记约定整行移除观测日志（纯逻辑，零 Clang 依赖）。
 // 约定：观测行的字符串字面量以 "[obs] 开头（内置模板与自定义模板都应保留
-// 该前缀，strip/幂等共用）。整行删除，不解析 AST——friend 声明/定义等非
-// 观测行不受影响。
+// 该前缀，strip/幂等共用）；引擎自动补的 include 行带 // [obs-auto] 标记，
+// 一并删除。整行删除，不解析 AST——friend 声明/定义等非观测行不受影响。
 #include <string>
 #include <vector>
 

@@ -67,6 +67,21 @@ TEST_CASE(strip_no_match_empty) {
   EXPECT_TRUE(es.empty());
 }
 
+TEST_CASE(strip_auto_include_removed) {
+  // 引擎自动补的 include（// [obs-auto] 标记）与观测行一并删除
+  auto es = stripObsEdits(
+      "#include <utility>\n"
+      "#include <iostream> // [obs-auto]\n"
+      "int f() {\n"
+      "  int sum = 1;\n"
+      "  std::cout << \"[obs] sum=\" << sum << std::endl;\n"
+      "  return sum;\n"
+      "}\n");
+  EXPECT_EQ(static_cast<int>(es.size()), 2);
+  EXPECT_EQ(es[0].start.line, 2);
+  EXPECT_EQ(es[1].start.line, 5);
+}
+
 TEST_CASE(strip_write_roundtrip) {
   // 落盘往返：注入形态的文件经 strip + applyEditsToFiles 后还原
   std::string p = "strip_test_roundtrip.cpp";

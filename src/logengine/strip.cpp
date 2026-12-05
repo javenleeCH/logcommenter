@@ -25,8 +25,12 @@ std::vector<TextEdit> stripObsEdits(const std::string &data) {
 
   std::vector<TextEdit> edits;
   for (size_t i = 0; i < lines.size(); ++i) {
-    // 观测标记约定：字符串字面量以 "[obs] 开头（含被 // 注释掉的观测行）。
-    if (lines[i].find("\"[obs]") == std::string::npos) continue;
+    // 观测标记约定：字符串字面量以 "[obs] 开头（含被 // 注释掉的观测行）；
+    // 或引擎自动补的 include 行（带 // [obs-auto] 标记，见 addHeaderInclude）
+    // ——两类都整行删除，保证 inject→strip 字节级还原。
+    if (lines[i].find("\"[obs]") == std::string::npos &&
+        lines[i].find("// [obs-auto]") == std::string::npos)
+      continue;
     const int L = static_cast<int>(i) + 1;
     TextEdit e;
     e.text = "";

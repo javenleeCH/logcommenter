@@ -20,6 +20,8 @@
   M. --strip 闭环：注入→strip 字节级还原、无需 compile_commands、幂等、
      目录形态跨文件数组且干净文件不受影响
   N. --template 自定义模板：cerr 渲染、apply 后可编译、同模板幂等、strip 可移除
+  O. 主文件无 <iostream>：自动补 include（[obs-auto] 标记）、apply 后可编译、
+     幂等、strip 连自动 include 一起字节级还原
 
 """
 import glob
@@ -457,6 +459,48 @@ def main():
     os.remove(nsrc)
     os.remove(napplied)
     clean(cc_n, cc_na)
+
+    # O) 主文件无 <iostream>（skia 真实工程坑）：注入必须自动补
+    #    #include <iostream> // [obs-auto]；apply 后可编译；幂等；
+    #    strip 连自动 include 一起移除，字节级还原。
+    osrc = os.path.join(e2e_dir, "noiostream_sample.cpp")
+    cc_o = os.path.join(e2e_dir, "cc_noiostream.json")
+    with open(cc_o, "w", encoding="utf-8") as f:
+        json.dump([{"file": osrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % osrc}], f)
+    d = run(exe, ["--inject", "--file", osrc, "--var", "sum",
+                  "--compile-commands", cc_o])
+    t = json.dumps(d)
+    if "#include <iostream> // [obs-auto]" not in t or "[obs] sum=" not in t:
+        fail("missing auto iostream include or obs line: %s" % t)
+    oapplied = os.path.join(e2e_dir, "noiostream_applied.cpp")
+    shutil.copyfile(osrc, oapplied)
+    edits = d["edits"] if isinstance(d, dict) else \
+        [e for g in d for e in g["edits"]]
+    content = apply_edits(oapplied, edits)
+    # newline=""：Windows 下 open(w) 默认把 \n 转 \r\n，会破坏字节级还原比对
+    with open(oapplied, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", oapplied],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("noiostream applied copy does not compile:\n%s" % r.stderr)
+    cc_oa = os.path.join(e2e_dir, "cc_noiostream_applied.json")
+    with open(cc_oa, "w", encoding="utf-8") as f:
+        json.dump([{"file": oapplied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" %
+                    oapplied}], f)
+    d = run(exe, ["--inject", "--file", oapplied, "--var", "sum",
+                  "--compile-commands", cc_oa])
+    n = len(d["edits"]) if isinstance(d, dict) else \
+        sum(len(g["edits"]) for g in d)
+    if n:
+        fail("noiostream inject not idempotent: %s" % json.dumps(d))
+    run(exe, ["--strip", "--file", oapplied, "--write"])
+    if open(oapplied, "rb").read() != open(osrc, "rb").read():
+        fail("strip did not restore bytes (auto include left behind?)")
+    os.remove(oapplied)
+    clean(cc_o, cc_oa)
 
     clean(hdr_e2e, applied, cc_path, applied_cc)
     print("E2E B-group (lookup/friend/multi-file/idempotent/fallback) OK")

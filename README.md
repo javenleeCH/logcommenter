@@ -158,11 +158,28 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：89 cases / 244 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template）、edit 落盘（file_apply，含区间删除）、strip 与 PCH 指令层 preamble。
+- **单测**（`logcommenter_tests`）：90 cases / 247 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template）、edit 落盘（file_apply，含区间删除）、strip 与 PCH 指令层 preamble。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
-  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / PCH 等价性 / 降级）。
+  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）。
 - **工具链构建**（`.github/workflows/toolchain.yml`，手动触发，`build_type` 可选 release/debug）：把静态 LLVM/Clang 构建安装并打包，上传到 `toolchain-llvm-<ver>` release asset。
+
+## 真实工程验证（skia-python / Skia）
+
+在 skia-python 自带的 Skia（**3347 条 clang-cl compile_commands，10.3MB**）与 pybind11 绑定层（45 条 MSVC cl.exe 条目）上跑 inject → 幂等 → strip 全闭环（Windows 本机实测）：
+
+| 指标 | 实测 |
+|---|---|
+| 冷启动（建索引 + 解析 GPU 重头文件 TU `GrPipeline.cpp`） | 3.6s |
+| 热索引 + PCH 命中 | 0.93s |
+| 热索引、禁用 PCH | 1.9s |
+| 索引文件 `.logc-idx` | 304KB（源 db 的 2.9%） |
+| 单文件 inject（Skia core/gpu TU，无 PCH 命中） | 1.3–1.8s |
+| 绑定层 pybind11 TU 冷解析（cl.exe 驱动） | 7.7s |
+| 目录级 strip（4 文件批量） | 31ms |
+
+- 目标覆盖 `int` / `SkPixmap` 对象（地址兜底）/ `vector<const char*>` / `vector<int>`（容器内容打印 IIFE + 自动补 `<sstream>`）；全部 strip 后**字节级还原**、重复注入 **0 新 edit**。
+- 真实工程立刻暴露并已修复一个 P0：观测行用 `std::cout` 但 Skia TU 不 include `<iostream>` → apply 后编译不过。现引擎自动补 `#include <iostream> // [obs-auto]`（与 `<sstream>` 同机制），strip 连自动 include 一并移除，闭环保持字节级还原。回归：E2E O 组（`tests/e2e/noiostream_sample.cpp`）。
 
 ## Release
 

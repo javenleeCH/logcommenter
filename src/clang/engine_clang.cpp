@@ -632,7 +632,7 @@ class EngineAction : public ASTFrontendAction {
       }
     }
     // 容器观测表达式用 std::ostringstream：主文件缺 <sstream> 时补 include。
-    if (col_.needsSstream) addSstreamInclude(SM);
+    if (col_.needsSstream) addHeaderInclude(SM, "sstream");
     // 整行模式（产品方案 §3.4：选中整行插入该行前）：--position 未落在任何
     // 变量 token 上（无注入）时，在选中行行首插入一行位置标记日志，缩进跟随
     // 原行；空行 / 该行已注入过则跳过。这里不再要求 --var 为空——插件选中
@@ -660,16 +660,32 @@ class EngineAction : public ASTFrontendAction {
         }
       }
     }
+    // 真实工程回归（skia GrPipeline.cpp）：观测行用 std::cout 但主文件没有
+    // #include <iostream> → apply 后编译不过。与 <sstream> 同机制自动补
+    // include：扫描主文件 edit 文本里的 std::cout/cerr/clog/ostream（friend
+    // 定义用 std::ostream）。自定义模板用其他库（spdlog 等）的头由用户负责。
+    bool needsIostream = false;
+    for (const TextEdit &e : *edits_) {
+      if (!e.file.empty() && e.file != args_.file) continue;  // 头文件 edit 不管
+      if (e.text.find("std::cout") != std::string::npos ||
+          e.text.find("std::cerr") != std::string::npos ||
+          e.text.find("std::clog") != std::string::npos ||
+          e.text.find("std::ostream") != std::string::npos) {
+        needsIostream = true;
+        break;
+      }
+    }
+    if (needsIostream) addHeaderInclude(SM, "iostream");
     if (edits_->empty() && err_) {
       *err_ = "no matching target found";
     }
   }
 
  private:
-  // <sstream> include edit：已含 sstream include 则跳过（幂等）；否则插到
+  // 头文件 include edit：主文件已含该 include 则跳过（幂等）；否则插到
   // 最后一条 #include 行之后（无 include 时插到文件开头）。行尾列语义与
   // 观测插入一致（col = 行长+1，插在换行符之前）。
-  void addSstreamInclude(SourceManager &SM) {
+  void addHeaderInclude(SourceManager &SM, const std::string &header) {
     const FileID fid = SM.getMainFileID();
     StringRef buf = SM.getBufferData(fid);
     bool has = false, anyInc = false;
@@ -681,7 +697,7 @@ class EngineAction : public ASTFrontendAction {
       StringRef t = line.ltrim(" \t");
       if (t.starts_with("#") &&
           t.drop_front(1).ltrim(" \t").starts_with("include")) {
-        if (line.find("sstream") != StringRef::npos) has = true;
+        if (line.find(header) != StringRef::npos) has = true;
         lastIncEnd = end;
         anyInc = true;
       }
@@ -696,11 +712,11 @@ class EngineAction : public ASTFrontendAction {
       if (!at.isValid()) return;
       e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
       e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
-      e.text = "\n#include <sstream>";
+      e.text = "\n#include <" + header + "> // [obs-auto]";
     } else {
       e.start.line = 1;
       e.start.col = 1;
-      e.text = "#include <sstream>\n";
+      e.text = "#include <" + header + "> // [obs-auto]\n";
     }
     e.end = e.start;
     edits_->push_back(e);
