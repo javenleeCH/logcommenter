@@ -26,11 +26,15 @@
   logcommenter --comment --file <path|dir> --compile-commands <compile_commands.json>
       [--marker <str>]
   logcommenter --strip --file <path|dir>
+  logcommenter --mcp
 
 选项:
   --inject / --comment        动作：注入观测日志 / 注释标记日志
   --strip                     动作：整行移除观测日志（按 "[obs] 标记约定，
                               纯文本、无需 compile_commands；支持目录）
+  --mcp                       stdio JSON-RPC 服务模式（MCP）：inject/comment/
+                              strip 三个 tool，索引常驻 + 探查过的 TU AST
+                              缓存（LRU），多目标单趟解析；CLI 用法不变
   --file PATH                 待处理源文件；--comment/--strip 时可为目录（递归批量，
                               无 compile_commands 条目的文件走文本降级）
   --marker STR                注释：日志标记字符串（默认 pengtest）
@@ -53,11 +57,11 @@
 
 ```json
 { "file": "src/sample.cpp",
-  "edits": [ { "range": { "start": {"line":10,"col":18}, "end": {"line":10,"col":18} },
-               "text": "\n    std::cout << \"[obs] total=\" << total << std::endl;" } ] }
+  "edits": [ { "range": { "start": {"line":10,"col":101}, "end": {"line":10,"col":101} },
+               "text": "\n  std::cout << \"[obs] total=\" << total << std::endl;" } ] }
 ```
 
-TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符**之前**（1-based，`col=行长+1` 即行尾）；`start < end` 为区间替换（`--strip` 的整行删除即 `text` 为空的区间替换）。注入点为声明语句（含 `;`）之后，应用后即是合法 C++。
+TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符**之前**（1-based，`col=行长+1` 即行尾）；`start < end` 为区间替换（`--strip` 的整行删除即 `text` 为空的区间替换）。注入点为声明语句（含 `;`）之后并做**行尾收敛**——行尾注释/空白留在原声明行（上例 col 101 即该行行尾），观测行不带走它们，`--strip` 后字节级还原；应用后即是合法 C++。
 
 ### 观测能力
 
@@ -65,7 +69,7 @@ TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符
 - **STL 容器**（`vector/deque/list/set/map/unordered_*` 等）：生成内容打印表达式（range-for 拼接 `[a, b, c]`，map 打印 `key: value`），嵌套容器展开两层；首次注入自动补 `#include <sstream>`。
 - **对象 / 复杂类型**（不可直接 `<<`）：自动兜底打印地址 `(const void*)&var` + 类型名，保证有观测输出。
 - **`--position` 命中声明处或引用处**：光标落在变量 token 上即可，不必输入名字——VSCode 右键"加观测日志"的核心场景。
-- **插入位置与幂等**：观测语句插在声明语句（含 `;`）之后；`for/if/switch` 头部声明的观测插到循环/分支体开头；同一变量重复注入自动跳过，不叠加。
+- **插入位置与幂等**：观测语句插在声明语句（含 `;`）之后并做行尾收敛——行尾注释/空白留在原声明行（`--strip` 字节级还原）；`for/if/switch` 头部声明的观测插到循环/分支体开头；同一变量重复注入自动跳过，不叠加。
 - **范围**：支持函数局部变量（声明后插入）与函数形参（函数体开头插入）；全局变量/类静态成员仅在 `--position` 命中引用处时支持（插到引用所在函数体开头），纯 `--var` 无法定位全局观测点；对象不可 `<<` 且为用户可改的非模板类时，`--friend` 在类内注入 friend 声明、非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`，不可流式位域跳过）。
 
 ## 架构
@@ -75,12 +79,15 @@ src/
 ├── logengine/              # 纯逻辑层，零 Clang 依赖，本机可编译单测
 │   ├── format_table.*      # QualType → 观测表达式（流式 / 地址兜底）
 │   ├── text_edit.*         # 1-based TextEdit 结构 + JSON 序列化
+│   ├── json.*              # 最小 JSON 解析/序列化（MCP 协议承载，零依赖）
 │   ├── compile_index.*     # 偏移索引 + 持久化缓存（.logc-idx）
-│   └── args.*              # CLI 参数解析（--var / --position）
+│   └── args.*              # CLI 参数解析（--var / --position / --mcp）
 ├── clang/
-│   ├── engine_clang.*      # LibTooling AST 适配层：注释/注入 matcher
+│   ├── engine_clang.*      # LibTooling AST 适配层：注释/注入 matcher + 会话 AST 缓存
+│   ├── ops.*               # 文件/目录级操作（comment 批量 / strip），CLI 与 MCP 共用
+│   ├── mcp_server.*        # MCP stdio 服务（JSON-RPC 2.0，三个 tool）
 │   └── type_format.*       # AST 类型分类 → 观测表达式（容器内容打印）
-├── main.cpp                # CLI 入口
+├── main.cpp                # CLI 入口（--mcp 转服务模式）
 └── sample.cpp              # E2E 样例（含 pengtest 日志 + 对象/基本类型变量）
 ```
 
@@ -105,6 +112,36 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
 - PCH 失配（依赖头被改等）自动弃缓存裸解析，结果不受影响；删 `.logc-pch` 强制重建。
 
 实测（Vulkan 教程工程，vulkan.hpp + glm + glfw 共 5.5 万行模板头）：冷 8.3s → 暖 2.7s。
+
+### MCP 服务模式（`--mcp`）：AST 常驻，省掉重复 parse+match
+
+分阶段计时（`LOGC_TIMING=1`）显示 **88–92% 耗时在 clang 解析主文件 + AST 匹配**，
+索引/查找/setup 合计 <60ms。PCH 只能加速"解析"，而同一文件反复观测（agent 循环、
+交互式排查）每次仍要重 parse。`--mcp` 把工具做成 **stdio JSON-RPC（MCP）服务**：
+进程常驻、探查过的 TU 的 AST 保活在内存里，后续调用**只重跑 matcher**，parse 直接跳过。
+
+- **协议**：MCP stdio 传输（JSON-RPC 2.0，按行分帧），`initialize` / `tools/list` /
+  `tools/call` / `ping`；stdout 只承载协议消息，日志/计时走 stderr。三个 tool：
+  `inject` / `comment` / `strip`，参数镜像 CLI（`file`、`compile_commands`、`marker`、
+  `template`、`friend`、`write`…），返回同一种 1-based TextEdit JSON。
+- **多目标单趟**：`inject` 支持 `vars: ["a","b",…]` 与 `positions: ["10:8",…]`
+  （positions 优先），一次引擎执行产出全部 edit——CLI 形态每个变量要起一次进程。
+- **AST 缓存（LRU）**：键 = 文件绝对路径 + 清洗后编译参数哈希 + 主文件 mtime/size，
+  任一变化即重建（clang 无增量 Sema，文件改后必须重 parse，与 clangd 同模型）；
+  容量默认 8 个 TU，`LOGC_AST_CACHE_MAX` 可调（0 = 禁用）。索引同样常驻
+  （mtime+size 双检失效）。只持有探查过的文件，不做后台任务。
+- **实测**（sample.cpp，Windows 本机）：冷调用 0.92s → 缓存命中 **0.026s**（~35×）；
+  重模板 TU 上收益随 parse 耗时线性放大（8s 级 TU 命中后只剩 matcher 的毫秒级）。
+- **CLI 形态不变**：不传 `--mcp` 仍是短生命周期进程（起→解析→返回→退出），
+  服务模式是调用方显式 opt-in；ASTUnit 构建失败自动回退与 CLI 完全一致的
+  ClangTool 路径。回归：`tools/e2e_mcp.py`（CI ast job 双平台）。
+
+接入示例（MCP 客户端配置）：
+
+```json
+{ "mcpServers": { "logcommenter": {
+    "command": "logcommenter", "args": ["--mcp"] } } }
+```
 
 ## 构建
 
@@ -158,10 +195,10 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：90 cases / 247 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template）、edit 落盘（file_apply，含区间删除）、strip 与 PCH 指令层 preamble。
+- **单测**（`logcommenter_tests`）：97 cases / 300 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、edit 落盘（file_apply，含区间删除）、strip、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
-  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）。
+  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）；双平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / 多目标单趟 / write+strip 闭环 / 错误协议）。
 - **工具链构建**（`.github/workflows/toolchain.yml`，手动触发，`build_type` 可选 release/debug）：把静态 LLVM/Clang 构建安装并打包，上传到 `toolchain-llvm-<ver>` release asset。
 
 ## 真实工程验证（skia-python / Skia）

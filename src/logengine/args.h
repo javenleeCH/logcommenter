@@ -13,6 +13,12 @@ struct CliArgs {
   std::string var;       // inject 用：选中的变量名
   int line = -1;         // inject/comment 用：选中行（1-based）
   int col = -1;          // inject 用：选中列（1-based）
+  // 多目标（MCP inject 的 vars[]/positions[]；CLI 单 --var/--position 由
+  // parseArgs 同步填充为单元素）。引擎按这两个集合匹配：positions 非空走
+  // 位置模式（任一位置命中即可），否则按 vars 名字集合匹配声明。
+  // var/line/col 保留给文本降级路径（templateFallback）与 CLI 兼容。
+  std::vector<std::string> vars;
+  std::vector<std::pair<int, int>> positions;
   std::string compileJson;  // compile_commands.json 路径
   std::string marker = "pengtest";  // comment 用：日志标记字符串（--marker 自定义）
   std::string tmpl;      // inject 用：观测日志模板（--template，{var}/{expr}/{type}
@@ -20,6 +26,7 @@ struct CliArgs {
   bool friend_ = false;     // inject 用：对象不可流式时注入 inline friend operator<<
                             // （改类所在头文件，需用户显式确认）
   bool write = false;       // --write：edit 直接写入目标文件（含跨文件 friend 头文件）
+  bool mcp = false;         // --mcp：stdio JSON-RPC 服务模式（AST 常驻，CLI 保留）
   bool internalPch = false;  // 隐藏内部旗标 --logc-internal-pch：构建 PCH 缓存
                              // 后退出（由引擎后台 detach 自调用，非用户接口）
   bool help = false;

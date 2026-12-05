@@ -1,0 +1,319 @@
+#include "mcp_server.h"
+
+#include <cstdio>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../logengine/args.h"
+#include "../logengine/file_apply.h"
+#include "../logengine/json.h"
+#include "../logengine/text_edit.h"
+#include "engine_clang.h"
+#include "ops.h"
+
+namespace logc {
+namespace {
+
+constexpr const char *kProtocolVersion = "2024-11-05";
+constexpr const char *kServerVersion = "0.4.0";
+
+JsonValue toolSchema(const char *name, const char *desc,
+                     std::vector<std::pair<std::string, JsonValue>> props,
+                     std::vector<std::string> required) {
+  JsonValue schema = JsonValue::object();
+  schema.set("type", JsonValue::of("object"));
+  JsonValue pj = JsonValue::object();
+  for (auto &kv : props) pj.set(kv.first, std::move(kv.second));
+  schema.set("properties", std::move(pj));
+  JsonValue req = JsonValue::array();
+  for (auto &r : required) req.push(JsonValue::of(r));
+  schema.set("required", std::move(req));
+  JsonValue t = JsonValue::object();
+  t.set("name", JsonValue::of(name));
+  t.set("description", JsonValue::of(desc));
+  t.set("inputSchema", std::move(schema));
+  return t;
+}
+
+JsonValue strProp(const char *desc) {
+  JsonValue p = JsonValue::object();
+  p.set("type", JsonValue::of("string"));
+  p.set("description", JsonValue::of(desc));
+  return p;
+}
+JsonValue boolProp(const char *desc) {
+  JsonValue p = JsonValue::object();
+  p.set("type", JsonValue::of("boolean"));
+  p.set("description", JsonValue::of(desc));
+  return p;
+}
+JsonValue strArrayProp(const char *desc) {
+  JsonValue p = JsonValue::object();
+  p.set("type", JsonValue::of("array"));
+  JsonValue items = JsonValue::object();
+  items.set("type", JsonValue::of("string"));
+  p.set("items", std::move(items));
+  p.set("description", JsonValue::of(desc));
+  return p;
+}
+
+JsonValue toolsList() {
+  JsonValue tools = JsonValue::array();
+  tools.push(toolSchema(
+      "inject",
+      "向 C++ 源文件注入类型感知观测日志（返回 1-based TextEdit JSON；"
+      "write=true 直接落盘）。vars 多变量单趟解析；positions 优先于 vars。",
+      {{"file", strProp("源文件绝对路径")},
+       {"compile_commands", strProp("compile_commands.json 路径")},
+       {"vars", strArrayProp("变量名列表（多目标单趟解析）")},
+       {"var", strProp("单变量名（vars 的便捷形式）")},
+       {"positions", strArrayProp("光标位置 \"line:col\" 列表（1-based）")},
+       {"position", strProp("单位置 \"line:col\"（positions 的便捷形式）")},
+       {"marker", strProp("日志标记（默认 pengtest）")},
+       {"template", strProp("观测模板，{var}/{expr}/{type} 占位符")},
+       {"friend", boolProp("对象不可流式时注入 friend operator<<（改头文件）")},
+       {"write", boolProp("edit 直接写入目标文件")}},
+      {"file", "compile_commands"}));
+  tools.push(toolSchema(
+      "comment",
+      "注释含标记的日志语句（file 可为目录批量；返回 TextEdit JSON）。",
+      {{"file", strProp("源文件或目录绝对路径")},
+       {"compile_commands", strProp("compile_commands.json 路径")},
+       {"marker", strProp("日志标记（默认 pengtest）")},
+       {"write", boolProp("edit 直接写入目标文件")}},
+      {"file", "compile_commands"}));
+  tools.push(toolSchema(
+      "strip",
+      "整行移除观测日志（纯文本，无需 compile_commands；file 可为目录）。",
+      {{"file", strProp("源文件或目录绝对路径")},
+       {"write", boolProp("edit 直接写入目标文件")}},
+      {"file"}));
+  JsonValue r = JsonValue::object();
+  r.set("tools", std::move(tools));
+  return r;
+}
+
+// tool 执行结果：json 为协议输出文本；code!=0 时 isError，text 承载错误。
+struct ToolOut {
+  int code = 0;
+  std::string text;
+  std::string warn;
+};
+
+ToolOut toolInject(const CliArgs &a, const std::string &exePath,
+                   EngineSession *session) {
+  ToolOut o;
+  std::vector<TextEdit> edits;
+  std::string err, warn;
+  if (!runClangEngine(a, a.compileJson, exePath, &edits, &err, &warn,
+                      session)) {
+    o.code = 1;
+    o.text = "error: " + err;
+    return o;
+  }
+  o.warn = warn;
+  if (a.write) {
+    WriteResult wr = applyEditsToFiles(a.file, edits);
+    if (!wr.ok) {
+      o.code = 1;
+      o.text = "error: --write: " + wr.error;
+      return o;
+    }
+  }
+  o.text = editsToJson(a.file, edits);
+  return o;
+}
+
+ToolOut dispatchTool(const std::string &name, const JsonValue &args,
+                     const std::string &exePath, EngineSession *session,
+                     std::string *paramErr) {
+  ToolOut o;
+  CliArgs a;
+  const JsonValue *file = args.find("file");
+  if (!file || !file->isString() || file->str.empty()) {
+    *paramErr = "file (non-empty string) is required";
+    return o;
+  }
+  a.file = file->str;
+  if (const JsonValue *w = args.find("write"); w && w->isBool())
+    a.write = w->boolean;
+  if (const JsonValue *m = args.find("marker"); m && m->isString() &&
+      !m->str.empty())
+    a.marker = m->str;
+
+  if (name == "strip") {
+    a.action = Action::kStrip;
+    OpsResult r = runStripOps(a);
+    o.code = r.code;
+    o.text = r.code == 0 ? r.json : r.stderrMsg;
+    if (r.code == 0) o.warn = r.stderrMsg;
+    return o;
+  }
+  const JsonValue *cc = args.find("compile_commands");
+  if (!cc || !cc->isString() || cc->str.empty()) {
+    *paramErr = "compile_commands (non-empty string) is required";
+    return o;
+  }
+  a.compileJson = cc->str;
+  if (name == "comment") {
+    a.action = Action::kComment;
+    OpsResult r = runCommentOps(a, exePath, session);
+    o.code = r.code;
+    o.text = r.code == 0 ? r.json : r.stderrMsg;
+    if (r.code == 0) o.warn = r.stderrMsg;
+    return o;
+  }
+  if (name == "inject") {
+    a.action = Action::kInject;
+    if (const JsonValue *t = args.find("template"); t && t->isString() &&
+        !t->str.empty())
+      a.tmpl = t->str;
+    if (const JsonValue *f = args.find("friend"); f && f->isBool())
+      a.friend_ = f->boolean;
+    // vars[]（去重、保序）；兼容单 var。
+    auto addVar = [&](const std::string &v) {
+      if (v.empty()) return;
+      for (const auto &x : a.vars)
+        if (x == v) return;
+      a.vars.push_back(v);
+    };
+    if (const JsonValue *vs = args.find("vars"); vs && vs->isArray())
+      for (const auto &v : vs->arr)
+        if (v.isString()) addVar(v.str);
+    if (const JsonValue *v = args.find("var"); v && v->isString())
+      addVar(v->str);
+    // positions[]（"line:col"）；兼容单 position。
+    auto addPos = [&](const std::string &s) {
+      int l = -1, c = -1;
+      if (!parsePosition(s, &l, &c)) return;
+      for (const auto &p : a.positions)
+        if (p.first == l && p.second == c) return;
+      a.positions.emplace_back(l, c);
+    };
+    if (const JsonValue *ps = args.find("positions"); ps && ps->isArray())
+      for (const auto &p : ps->arr)
+        if (p.isString()) addPos(p.str);
+    if (const JsonValue *p = args.find("position"); p && p->isString())
+      addPos(p->str);
+    // 降级路径镜像（templateFallback 用 var/line/col）。
+    if (!a.vars.empty()) a.var = a.vars[0];
+    if (!a.positions.empty()) {
+      a.line = a.positions[0].first;
+      a.col = a.positions[0].second;
+    }
+    return toolInject(a, exePath, session);
+  }
+  *paramErr = "unknown tool: " + name;
+  return o;
+}
+
+void sendMsg(const JsonValue &msg) {
+  std::cout << msg.dump() << "\n" << std::flush;
+}
+
+void sendResult(const JsonValue &id, JsonValue result) {
+  JsonValue r = JsonValue::object();
+  r.set("jsonrpc", JsonValue::of("2.0"));
+  r.set("id", id);
+  r.set("result", std::move(result));
+  sendMsg(r);
+}
+
+void sendError(const JsonValue &id, int code, const std::string &msg) {
+  JsonValue e = JsonValue::object();
+  e.set("code", JsonValue::of(static_cast<double>(code)));
+  e.set("message", JsonValue::of(msg));
+  JsonValue r = JsonValue::object();
+  r.set("jsonrpc", JsonValue::of("2.0"));
+  r.set("id", id);
+  r.set("error", std::move(e));
+  sendMsg(r);
+}
+
+}  // namespace
+
+int runMcpServer(const std::string &exePath) {
+  EngineSession *session = createEngineSession();
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+    JsonValue req;
+    std::string perr;
+    if (!jsonParse(line, &req, &perr) || !req.isObject()) {
+      sendError(JsonValue(), -32700, "parse error: " + perr);
+      continue;
+    }
+    const JsonValue *method = req.find("method");
+    if (!method || !method->isString()) {
+      sendError(JsonValue(), -32600, "invalid request: missing method");
+      continue;
+    }
+    const std::string m = method->str;
+    const JsonValue *idp = req.find("id");
+    JsonValue id = idp ? *idp : JsonValue();
+    const bool isNotification = (idp == nullptr);
+    const JsonValue *params = req.find("params");
+    JsonValue emptyObj = JsonValue::object();
+    const JsonValue &p = (params && params->isObject()) ? *params : emptyObj;
+
+    if (m == "initialize") {
+      JsonValue r = JsonValue::object();
+      std::string ver = kProtocolVersion;
+      if (const JsonValue *pv = p.find("protocolVersion"); pv && pv->isString())
+        ver = pv->str;  // 回显客户端版本（stdio 传输兼容多版本）
+      r.set("protocolVersion", JsonValue::of(ver));
+      JsonValue caps = JsonValue::object();
+      caps.set("tools", JsonValue::object());
+      r.set("capabilities", std::move(caps));
+      JsonValue info = JsonValue::object();
+      info.set("name", JsonValue::of("logcommenter"));
+      info.set("version", JsonValue::of(kServerVersion));
+      r.set("serverInfo", std::move(info));
+      sendResult(id, std::move(r));
+    } else if (m == "notifications/initialized" ||
+               m == "notifications/cancelled") {
+      // 通知：无响应。
+    } else if (m == "ping") {
+      sendResult(id, JsonValue::object());
+    } else if (m == "tools/list") {
+      sendResult(id, toolsList());
+    } else if (m == "tools/call") {
+      const JsonValue *name = p.find("name");
+      if (!name || !name->isString()) {
+        sendError(id, -32602, "tools/call: name (string) required");
+        continue;
+      }
+      const JsonValue *args = p.find("arguments");
+      JsonValue emptyArgs = JsonValue::object();
+      const JsonValue &aj = (args && args->isObject()) ? *args : emptyArgs;
+      std::string paramErr;
+      ToolOut o = dispatchTool(name->str, aj, exePath, session, &paramErr);
+      if (!paramErr.empty()) {
+        sendError(id, -32602, paramErr);
+        continue;
+      }
+      JsonValue content = JsonValue::array();
+      JsonValue c0 = JsonValue::object();
+      c0.set("type", JsonValue::of("text"));
+      c0.set("text", JsonValue::of(o.text));
+      content.push(std::move(c0));
+      if (!o.warn.empty()) {
+        JsonValue c1 = JsonValue::object();
+        c1.set("type", JsonValue::of("text"));
+        c1.set("text", JsonValue::of("warning: " + o.warn));
+        content.push(std::move(c1));
+      }
+      JsonValue r = JsonValue::object();
+      r.set("content", std::move(content));
+      if (o.code != 0) r.set("isError", JsonValue::of(true));
+      sendResult(id, std::move(r));
+    } else {
+      if (!isNotification) sendError(id, -32601, "method not found: " + m);
+    }
+  }
+  destroyEngineSession(session);
+  return 0;
+}
+
+}  // namespace logc

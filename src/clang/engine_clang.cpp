@@ -22,6 +22,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <list>
 
 #include "../logengine/compile_index.h"
 #include "../logengine/format_table.h"
@@ -34,15 +35,23 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
+#include "clang/Basic/Diagnostic.h"
+#include "clang/Basic/DiagnosticIDs.h"
+#include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Version.h"
+#include "clang/Driver/CreateInvocationFromArgs.h"
+#include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Lex/Lexer.h"
 #include "clang/Rewrite/Core/Rewriter.h"
+#include "clang/Serialization/PCHContainerOperations.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/Support/VirtualFileSystem.h"
 
 using namespace clang;
 using namespace clang::ast_matchers;
@@ -88,6 +97,38 @@ std::string lineIndentAt(const SourceManager &SM, SourceLocation loc) {
     else break;
   }
   return ind;
+}
+
+// 行尾收敛：把插入点从"';'/'{' 之后"移到行尾（行尾空白/注释之后）。
+// 否则行尾注释会被带到观测行上，strip 整行删除时原注释一并丢失，
+// 字节级还原破坏（CLI/MCP 同一语义）。规则：
+//   - 跳过空格/制表符；遇换行停（插到换行符之前，CRLF 保持）；
+//   - // 行注释跳到行尾；/* 块注释跳过 */（可跨行）；
+//   - 后面是真实代码（同行人另一条语句）：保持原插入点（旧语义；
+//     同行后续代码被带到观测行属既有限制，罕见）；未闭合块注释同理。
+SourceLocation skipTrailingCommentAndSpace(SourceManager &SM,
+                                           SourceLocation at) {
+  if (at.isInvalid()) return at;
+  bool invalid = false;
+  const char *data = SM.getCharacterData(at, &invalid);
+  if (invalid || !data) return at;
+  const char *p = data;
+  while (*p) {
+    if (*p == ' ' || *p == '\t') { ++p; continue; }
+    if (*p == '\r' || *p == '\n') break;
+    if (p[0] == '/' && p[1] == '/') {
+      while (*p && *p != '\r' && *p != '\n') ++p;
+      break;
+    }
+    if (p[0] == '/' && p[1] == '*') {
+      const char *close = std::strstr(p + 2, "*/");
+      if (!close) return at;
+      p = close + 2;
+      continue;
+    }
+    return at;  // 真实代码：保持旧插入点
+  }
+  return at.getLocWithOffset(static_cast<int>(p - data));
 }
 
 // 把任意文本安全嵌入 C++ 字符串字面量（类型名可能含 '\' 或 '"'）。
@@ -340,13 +381,22 @@ class Observer : public MatchFinder::MatchCallback {
             Ref ? Ref->getBeginLoc() : VD->getLocation())) !=
         SM.getMainFileID())
       return;
-    // 位置模式：光标必须落在命中的节点（声明或引用）自身范围内。
-    // 顺序要求：先位置过滤再 seen_ 去重——varDecl 与 declRefExpr 两个 matcher
-    // 对同一变量各回调一次，若先去重，"位置在引用处"的命中会被未过位置的
-    // 声明命中提前占用 seen_ 而整体落空。
-    if (args_.line > 0 &&
-        !locInRange(res, Ref ? Ref->getSourceRange() : VD->getSourceRange()))
+    // 位置模式：光标必须落在命中的节点（声明或引用）自身范围内；多位置
+    // （MCP positions[]）任一命中即可。顺序要求：先位置过滤再 seen_ 去重——
+    // varDecl 与 declRefExpr 两个 matcher 对同一变量各回调一次，若先去重，
+    // "位置在引用处"的命中会被未过位置的声明命中提前占用 seen_ 而整体落空。
+    if (!args_.positions.empty() &&
+        !anyPositionInRange(res, Ref ? Ref->getSourceRange()
+                                     : VD->getSourceRange()))
       return;
+    // 多变量模式（MCP vars[]）：matcher 匹配全部声明，这里按名字集合过滤。
+    if (args_.positions.empty() && !args_.vars.empty()) {
+      const std::string name = VD->getNameAsString();
+      bool in = false;
+      for (const std::string &v : args_.vars)
+        if (v == name) { in = true; break; }
+      if (!in) return;
+    }
     // 变量来源分三类：
     //   local  —— 函数局部变量：声明语句之后插入（原有逻辑）
     //   param  —— 形参：函数体开头插入
@@ -355,7 +405,7 @@ class Observer : public MatchFinder::MatchCallback {
     //             纯 --var 无法确定观测点（全局作用域不能插语句），跳过。
     const bool isParam = isa<ParmVarDecl>(VD);
     const bool isLocal = !isParam && VD->getParentFunctionOrMethod() != nullptr;
-    if (!isParam && !isLocal && (args_.line <= 0 || !Ref)) return;
+    if (!isParam && !isLocal && (args_.positions.empty() || !Ref)) return;
     if (!seen_.insert(VD->getCanonicalDecl()).second) return;
 
     std::string type = VD->getType().getAsString();
@@ -446,9 +496,11 @@ class Observer : public MatchFinder::MatchCallback {
     if (fmt.needsSstream) col_->needsSstream = true;
   }
 
-  // 插入点：优先声明语句结尾（DeclStmt，含 ';'）之后；for/if/switch/while
-  // 头部声明的观测日志插到复合语句体开头（插在头部内会破坏语法）；体不是
-  // 复合语句（无大括号）时放弃——插入会把原语句挤出循环/分支作用域。
+  // 插入点：优先声明语句结尾（DeclStmt，含 ';'）之后，再做行尾收敛
+  // （skipTrailingCommentAndSpace：行尾空白/注释留在原行，观测行不带走
+  // 它们，strip 才能字节级还原）；for/if/switch/while 头部声明的观测日志
+  // 插到复合语句体开头（插在头部内会破坏语法）；体不是复合语句（无大括号）
+  // 时放弃——插入会把原语句挤出循环/分支作用域。
   SourceLocation insertLocAfterDecl(const MatchFinder::MatchResult &res,
                                     const VarDecl *VD) const {
     SourceManager &SM = res.Context->getSourceManager();
@@ -470,12 +522,15 @@ class Observer : public MatchFinder::MatchCallback {
       }
       if (body) {
         if (!isa<CompoundStmt>(body)) return SourceLocation();
-        return Lexer::getLocForEndOfToken(body->getBeginLoc(), 0, SM, LO);
+        return skipTrailingCommentAndSpace(
+            SM, Lexer::getLocForEndOfToken(body->getBeginLoc(), 0, SM, LO));
       }
-      return Lexer::getLocForEndOfToken(DS->getEndLoc(), 0, SM, LO);
+      return skipTrailingCommentAndSpace(
+          SM, Lexer::getLocForEndOfToken(DS->getEndLoc(), 0, SM, LO));
     }
     // 无 DeclStmt（理论上函数局部都有）：退回声明末 token 之后
-    return VD->getSourceRange().getEnd().getLocWithOffset(1);
+    return skipTrailingCommentAndSpace(
+        SM, VD->getSourceRange().getEnd().getLocWithOffset(1));
   }
 
   // 插入点：函数体 { 之后（形参 / 全局变量观测）。仅函数**定义**（有复合体）
@@ -488,7 +543,8 @@ class Observer : public MatchFinder::MatchCallback {
     if (!body) return SourceLocation();
     SourceManager &SM = res.Context->getSourceManager();
     const LangOptions &LO = res.Context->getLangOpts();
-    return Lexer::getLocForEndOfToken(body->getBeginLoc(), 0, SM, LO);
+    return skipTrailingCommentAndSpace(
+        SM, Lexer::getLocForEndOfToken(body->getBeginLoc(), 0, SM, LO));
   }
 
   // 幂等探测：插入点后的源码（至多两行）已含该变量的观测标记则视为已注入。
@@ -502,9 +558,18 @@ class Observer : public MatchFinder::MatchCallback {
     return textHasMarker(data, marker);
   }
 
+  // 位置过滤：多位置任一落在范围上（含边界）即命中。
+  bool anyPositionInRange(const MatchFinder::MatchResult &res,
+                          SourceRange R) const {
+    for (const auto &lc : args_.positions)
+      if (locInRange(res, R, lc.first, lc.second)) return true;
+    return false;
+  }
+
   // 位置过滤：传入的 position (line,col) 必须落在范围上（含边界）。
   // 命中返回 true；未给 position 时不过滤（此时由 matcher 的 hasName 收敛）。
-  bool locInRange(const MatchFinder::MatchResult &res, SourceRange R) const {
+  bool locInRange(const MatchFinder::MatchResult &res, SourceRange R,
+                  int line, int col) const {
     SourceManager &SM = res.Context->getSourceManager();
     const LangOptions &LO = res.Context->getLangOpts();
     SourceLocation b = SM.getSpellingLoc(R.getBegin());
@@ -522,8 +587,8 @@ class Observer : public MatchFinder::MatchCallback {
       el = SM.getSpellingLineNumber(e2);
       ecl = SM.getSpellingColumnNumber(e2) - 1;
     }
-    unsigned L = static_cast<unsigned>(args_.line);
-    unsigned C = static_cast<unsigned>(args_.col);
+    unsigned L = static_cast<unsigned>(line);
+    unsigned C = static_cast<unsigned>(col);
     if (L < bl || L > el) return false;
     if (L == bl && C < bcl) return false;
     if (L == el && C > ecl) return false;
@@ -531,53 +596,274 @@ class Observer : public MatchFinder::MatchCallback {
   }
 };
 
+// matcher 注册：CLI 的 EngineConsumer 与 MCP 缓存 AST 的重匹配共用。
+// 多目标语义：positions 非空走位置模式（匹配全部引用+声明，回调按位置
+// 集合过滤）；否则单变量走 hasName 精确匹配，多变量匹配全部声明、回调
+// 按名字集合过滤（回调量与位置模式的全引用匹配同量级，可接受）。
+void setupMatchers(MatchFinder &mf, Observer &obs, const CliArgs &args) {
+  if (args.action == Action::kComment) {
+    mf.addMatcher(
+        callExpr(hasAnyArgument(stringLiteral().bind("func_log_str")))
+            .bind("log_call"),
+        &obs);
+    mf.addMatcher(
+        callExpr(
+            callee(functionDecl(hasName("operator<<"))),
+            hasArgument(1, stringLiteral().bind("stream_log_str")),
+            hasArgument(0, declRefExpr(
+                               to(varDecl(hasAnyName(
+                                   "cout", "cerr", "clog"))))))
+            .bind("log_stream"),
+        &obs);
+  } else if (args.action == Action::kInject) {
+    // 预收集 TU 内可见的 operator<< 声明（inject 类型实查用）。
+    // 收集回调在 run() 中先于 handleInject 处理（见 Observer::run）。
+    mf.addMatcher(
+        functionDecl(hasOverloadedOperatorName("<<")).bind("op_shift"),
+        &obs);
+    if (!args.positions.empty()) {
+      // 有光标位置时以位置为准：匹配引用（使用处）与声明（定义处），回调里
+      // 按 (line,col) 过滤。插件同时传 --var 与 --position，且 --var 可能是
+      // 选区文本/整行文本——若按名字匹配，同名变量会被全文件注入、整行文本
+      // 又匹配为空。位置过滤才是"选区映射到 AST 节点"的正确语义。
+      mf.addMatcher(declRefExpr().bind("target_ref"), &obs);
+      mf.addMatcher(varDecl().bind("target_var"), &obs);
+    } else if (args.vars.size() == 1) {
+      // 无位置（纯 --var）：只匹配同名声明
+      mf.addMatcher(varDecl(hasName(args.vars[0])).bind("target_var"), &obs);
+    } else if (args.vars.size() > 1) {
+      mf.addMatcher(varDecl().bind("target_var"), &obs);
+    }
+  }
+}
+
 class EngineConsumer : public ASTConsumer {
  public:
   EngineConsumer(const CliArgs &args, Collector *c, MatchFinder *mf)
-      : args_(args), observer_(args, c), mf_(mf) {
-    if (args_.action == Action::kComment) {
-      mf_->addMatcher(
-          callExpr(hasAnyArgument(stringLiteral().bind("func_log_str")))
-              .bind("log_call"),
-          &observer_);
-      mf_->addMatcher(
-          callExpr(
-              callee(functionDecl(hasName("operator<<"))),
-              hasArgument(1, stringLiteral().bind("stream_log_str")),
-              hasArgument(0, declRefExpr(
-                                 to(varDecl(hasAnyName(
-                                     "cout", "cerr", "clog"))))))
-              .bind("log_stream"),
-          &observer_);
-    } else if (args_.action == Action::kInject) {
-      // 预收集 TU 内可见的 operator<< 声明（inject 类型实查用）。
-      // 收集回调在 run() 中先于 handleInject 处理（见 Observer::run）。
-      mf_->addMatcher(
-          functionDecl(hasOverloadedOperatorName("<<")).bind("op_shift"),
-          &observer_);
-      if (args_.line > 0) {
-        // 有光标位置时以位置为准：匹配引用（使用处）与声明（定义处），回调里
-        // 按 (line,col) 过滤。插件同时传 --var 与 --position，且 --var 可能是
-        // 选区文本/整行文本——若按名字匹配，同名变量会被全文件注入、整行文本
-        // 又匹配为空。位置过滤才是"选区映射到 AST 节点"的正确语义。
-        mf_->addMatcher(declRefExpr().bind("target_ref"), &observer_);
-        mf_->addMatcher(varDecl().bind("target_var"), &observer_);
-      } else if (!args_.var.empty()) {
-        // 无位置（纯 --var）：只匹配同名声明
-        mf_->addMatcher(varDecl(hasName(args_.var)).bind("target_var"),
-                        &observer_);
-      }
-    }
+      : observer_(args, c), mf_(mf) {
+    setupMatchers(*mf_, observer_, args);
   }
   void HandleTranslationUnit(ASTContext &Ctx) override {
     mf_->matchAST(Ctx);
   }
 
  private:
-  const CliArgs &args_;
   Observer observer_;
   MatchFinder *mf_;
 };
+
+// 去掉单行里的 // 与 /* */ 注释（跨行块注释状态经 inBlock 传递），保留
+// 字符串/字符字面量内容，避免字面量里的注释记号被误判。供识别"真实代码行"。
+std::string stripLineComments(StringRef line, bool &inBlock) {
+  std::string out;
+  size_t i = 0, n = line.size();
+  while (i < n) {
+    if (inBlock) {
+      size_t close = line.find("*/", i);
+      if (close == StringRef::npos) {
+        i = n;
+      } else {
+        inBlock = false;
+        i = close + 2;
+      }
+      continue;
+    }
+    char c = line[i];
+    if (c == '/' && i + 1 < n && line[i + 1] == '/') break;
+    if (c == '/' && i + 1 < n && line[i + 1] == '*') {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      char q = c;
+      out += c;
+      ++i;
+      while (i < n) {
+        if (line[i] == '\\' && i + 1 < n) {
+          out += line[i];
+          out += line[i + 1];
+          i += 2;
+          continue;
+        }
+        out += line[i];
+        if (line[i] == q) {
+          ++i;
+          break;
+        }
+        ++i;
+      }
+      continue;
+    }
+    out += c;
+    ++i;
+  }
+  return out;
+}
+
+// 头文件 include edit：主文件已含该 include 则跳过（幂等）；否则插到
+// **文件头 include 块**的最后一条 #include 之后（头部无 include 时插到
+// 文件开头）。真实工程回归（skia SkFontMgr_win_dw.cpp）：EOF 处还有一条
+// #include（供内联定义用），若取全文件最后一条 include，自动补的
+// <iostream> 会落在所有代码之后，apply 后编译不过、幂等检查也随之失败。
+// 因此只统计第一条真实代码行之前的 include；注释/预处理行不算代码
+// （带块注释与字符串字面量状态跟踪）。行尾列语义与观测插入一致
+// （col = 行长+1，插在换行符之前）。
+void addHeaderInclude(SourceManager &SM, const std::string &header,
+                      std::vector<TextEdit> *edits) {
+  const FileID fid = SM.getMainFileID();
+  StringRef buf = SM.getBufferData(fid);
+  bool has = false, anyInc = false;
+  size_t lastIncEnd = 0, pos = 0;
+  bool inBlock = false, seenCode = false;
+  for (;;) {
+    size_t nl = buf.find('\n', pos);
+    size_t end = (nl == StringRef::npos) ? buf.size() : nl;
+    StringRef line = buf.slice(pos, end);
+    std::string code = stripLineComments(line, inBlock);
+    StringRef t = StringRef(code).trim();
+    if (t.starts_with("#")) {
+      if (t.drop_front(1).ltrim(" \t").starts_with("include")) {
+        if (t.find(header) != StringRef::npos) has = true;
+        if (!seenCode) {
+          lastIncEnd = end;
+          anyInc = true;
+        }
+      }
+    } else if (!t.empty()) {
+      seenCode = true;
+    }
+    if (nl == StringRef::npos) break;
+    pos = nl + 1;
+  }
+  if (has) return;
+  TextEdit e;  // file 留空 = 主文件：保持单文件输出协议不变成数组
+  if (anyInc) {
+    SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
+        static_cast<int>(lastIncEnd));
+    if (!at.isValid()) return;
+    e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
+    e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
+    e.text = "\n#include <" + header + "> // [obs-auto]";
+  } else {
+    e.start.line = 1;
+    e.start.col = 1;
+    e.text = "#include <" + header + "> // [obs-auto]\n";
+  }
+  e.end = e.start;
+  edits->push_back(e);
+}
+
+// AST 匹配结果 → TextEdit 协议输出。CLI 的 EndSourceFileAction 与 MCP
+// 缓存 AST 的重匹配共用：插入/friend/自动 include/整行兜底逻辑两条路径
+// 完全一致，保证 CLI 与服务输出字节级一致。
+void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
+                   std::vector<TextEdit> *edits, std::string *err) {
+  for (auto &p : col.inserts) {
+    // 协议不变量：非 friend edit 必须位于主文件（--file）。防御性兜底——
+    // 头文件/宏合成位置即便漏过上游过滤，也不允许以主文件行号输出。
+    if (SM.getFileID(SM.getFileLoc(p.first)) != SM.getMainFileID())
+      continue;
+    TextEdit e;
+    e.start.line = SM.getSpellingLineNumber(p.first);
+    e.start.col = SM.getSpellingColumnNumber(p.first);
+    e.end = e.start;
+    e.text = p.second;
+    edits->push_back(e);
+  }
+  // friend 注入：目标在类所在文件（通常为头文件，跨文件 TextEdit）。
+  // 类定义在主文件（--file）时用 --file 路径，否则用 SourceManager 解析
+  // 出的头文件路径。
+  for (auto &p : col.friendInserts) {
+    FileID fid = SM.getFileID(p.first);
+    TextEdit e;
+    e.start.line = SM.getSpellingLineNumber(p.first);
+    e.start.col = SM.getSpellingColumnNumber(p.first);
+    e.end = e.start;
+    e.text = p.second;
+    if (fid == SM.getMainFileID()) {
+      e.file = args.file;
+    } else {
+      std::string f = SM.getFilename(p.first).str();
+      e.file = f.empty() ? args.file : f;
+    }
+    edits->push_back(e);
+  }
+  // friend 函数定义：非 inline，追加到主文件 .cpp 末尾（规划 §4.1 拍板方案：
+  // 声明进类定义、定义放 .cpp）。插入点取“最后一个换行符之前”的行尾列，
+  // 不依赖“文件末尾空行”是否存在（VSCode applyEdit / splitlines 视图里
+  // 末尾换行后没有独立空行，按 N+1 行插入会越界）。
+  if (!col.friendDefs.empty()) {
+    const FileID fid = SM.getMainFileID();
+    StringRef buf = SM.getBufferData(fid);
+    size_t end = buf.size();
+    if (end > 0 && buf[end - 1] == '\n') --end;
+    if (end > 0 && buf[end - 1] == '\r') --end;
+    SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
+        static_cast<int>(end));
+    if (at.isValid()) {
+      TextEdit e;
+      e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
+      e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
+      e.end = e.start;
+      e.file = args.file;
+      e.text = (end == 0 ? "" : "\n\n");
+      for (const std::string &def : col.friendDefs) e.text += def + "\n";
+      edits->push_back(e);
+    }
+  }
+  // 容器观测表达式用 std::ostringstream：主文件缺 <sstream> 时补 include。
+  if (col.needsSstream) addHeaderInclude(SM, "sstream", edits);
+  // 整行模式（产品方案 §3.4：选中整行插入该行前）：position 未落在任何
+  // 变量 token 上（无注入）时，在选中行行首插入一行位置标记日志，缩进跟随
+  // 原行；空行 / 该行已注入过则跳过。多位置（MCP positions[]）逐行兜底、
+  // 同行去重。这里不再要求 var 为空——插件选中整行时会把整行文本当
+  // --var 传过来，按名字匹配必然为空；位置才是语义依据，整行应走兜底
+  // 而不是报 "no matching target found"。
+  if (edits->empty() && args.action == Action::kInject &&
+      !args.positions.empty()) {
+    std::set<unsigned> doneLines;
+    for (const auto &lc : args.positions) {
+      const unsigned L = static_cast<unsigned>(lc.first);
+      if (!doneLines.insert(L).second) continue;
+      SourceLocation ls = SM.translateLineCol(SM.getMainFileID(), L, 1);
+      if (!ls.isValid()) continue;
+      bool invalid = false;
+      const char *data = SM.getCharacterData(ls, &invalid);
+      if (invalid || !data || *data == '\0' || *data == '\n' || *data == '\r')
+        continue;
+      std::string marker = "\"[obs] line " + std::to_string(L) + "\"";
+      if (textHasMarker(data, marker)) continue;
+      TextEdit e;
+      e.start.line = static_cast<int>(L);
+      e.start.col = 1;
+      e.end = e.start;
+      e.text = lineIndentAt(SM, ls) +
+               "std::cout << \"[obs] line " + std::to_string(L) +
+               "\" << std::endl;\n";
+      edits->push_back(e);
+    }
+  }
+  // 真实工程回归（skia GrPipeline.cpp）：观测行用 std::cout 但主文件没有
+  // #include <iostream> → apply 后编译不过。与 <sstream> 同机制自动补
+  // include：扫描主文件 edit 文本里的 std::cout/cerr/clog/ostream（friend
+  // 定义用 std::ostream）。自定义模板用其他库（spdlog 等）的头由用户负责。
+  bool needsIostream = false;
+  for (const TextEdit &e : *edits) {
+    if (!e.file.empty() && e.file != args.file) continue;  // 头文件 edit 不管
+    if (e.text.find("std::cout") != std::string::npos ||
+        e.text.find("std::cerr") != std::string::npos ||
+        e.text.find("std::clog") != std::string::npos ||
+        e.text.find("std::ostream") != std::string::npos) {
+      needsIostream = true;
+      break;
+    }
+  }
+  if (needsIostream) addHeaderInclude(SM, "iostream", edits);
+  if (edits->empty() && err) {
+    *err = "no matching target found";
+  }
+}
 
 class EngineAction : public ASTFrontendAction {
  public:
@@ -602,214 +888,13 @@ class EngineAction : public ASTFrontendAction {
   }
 
   void EndSourceFileAction() override {
-    SourceManager &SM = getCompilerInstance().getSourceManager();
-    for (auto &p : col_.inserts) {
-      // 协议不变量：非 friend edit 必须位于主文件（--file）。防御性兜底——
-      // 头文件/宏合成位置即便漏过上游过滤，也不允许以主文件行号输出。
-      if (SM.getFileID(SM.getFileLoc(p.first)) != SM.getMainFileID())
-        continue;
-      TextEdit e;
-      e.start.line = SM.getSpellingLineNumber(p.first);
-      e.start.col = SM.getSpellingColumnNumber(p.first);
-      e.end = e.start;
-      e.text = p.second;
-      edits_->push_back(e);
-    }
-    // friend 注入：目标在类所在文件（通常为头文件，跨文件 TextEdit）。
-    // 类定义在主文件（--file）时用 --file 路径，否则用 SourceManager 解析
-    // 出的头文件路径。
-    for (auto &p : col_.friendInserts) {
-      FileID fid = SM.getFileID(p.first);
-      TextEdit e;
-      e.start.line = SM.getSpellingLineNumber(p.first);
-      e.start.col = SM.getSpellingColumnNumber(p.first);
-      e.end = e.start;
-      e.text = p.second;
-      if (fid == SM.getMainFileID()) {
-        e.file = args_.file;
-      } else {
-        std::string f = SM.getFilename(p.first).str();
-        e.file = f.empty() ? args_.file : f;
-      }
-      edits_->push_back(e);
-    }
-    // friend 函数定义：非 inline，追加到主文件 .cpp 末尾（规划 §4.1 拍板方案：
-    // 声明进类定义、定义放 .cpp）。插入点取“最后一个换行符之前”的行尾列，
-    // 不依赖“文件末尾空行”是否存在（VSCode applyEdit / splitlines 视图里
-    // 末尾换行后没有独立空行，按 N+1 行插入会越界）。
-    if (!col_.friendDefs.empty()) {
-      const FileID fid = SM.getMainFileID();
-      StringRef buf = SM.getBufferData(fid);
-      size_t end = buf.size();
-      if (end > 0 && buf[end - 1] == '\n') --end;
-      if (end > 0 && buf[end - 1] == '\r') --end;
-      SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
-          static_cast<int>(end));
-      if (at.isValid()) {
-        TextEdit e;
-        e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
-        e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
-        e.end = e.start;
-        e.file = args_.file;
-        e.text = (end == 0 ? "" : "\n\n");
-        for (const std::string &def : col_.friendDefs) e.text += def + "\n";
-        edits_->push_back(e);
-      }
-    }
-    // 容器观测表达式用 std::ostringstream：主文件缺 <sstream> 时补 include。
-    if (col_.needsSstream) addHeaderInclude(SM, "sstream");
-    // 整行模式（产品方案 §3.4：选中整行插入该行前）：--position 未落在任何
-    // 变量 token 上（无注入）时，在选中行行首插入一行位置标记日志，缩进跟随
-    // 原行；空行 / 该行已注入过则跳过。这里不再要求 --var 为空——插件选中
-    // 整行时会把整行文本当 --var 传过来，按名字匹配必然为空；位置才是语义
-    // 依据，整行应走兜底而不是报 "no matching target found"。
-    if (edits_->empty() && args_.action == Action::kInject &&
-        args_.line > 0) {
-      const unsigned L = static_cast<unsigned>(args_.line);
-      SourceLocation ls = SM.translateLineCol(SM.getMainFileID(), L, 1);
-      if (ls.isValid()) {
-        bool invalid = false;
-        const char *data = SM.getCharacterData(ls, &invalid);
-        if (!invalid && data && *data != '\0' && *data != '\n' && *data != '\r') {
-          std::string marker = "\"[obs] line " + std::to_string(L) + "\"";
-          if (!textHasMarker(data, marker)) {
-            TextEdit e;
-            e.start.line = static_cast<int>(L);
-            e.start.col = 1;
-            e.end = e.start;
-            e.text = lineIndentAt(SM, ls) +
-                     "std::cout << \"[obs] line " + std::to_string(L) +
-                     "\" << std::endl;\n";
-            edits_->push_back(e);
-          }
-        }
-      }
-    }
-    // 真实工程回归（skia GrPipeline.cpp）：观测行用 std::cout 但主文件没有
-    // #include <iostream> → apply 后编译不过。与 <sstream> 同机制自动补
-    // include：扫描主文件 edit 文本里的 std::cout/cerr/clog/ostream（friend
-    // 定义用 std::ostream）。自定义模板用其他库（spdlog 等）的头由用户负责。
-    bool needsIostream = false;
-    for (const TextEdit &e : *edits_) {
-      if (!e.file.empty() && e.file != args_.file) continue;  // 头文件 edit 不管
-      if (e.text.find("std::cout") != std::string::npos ||
-          e.text.find("std::cerr") != std::string::npos ||
-          e.text.find("std::clog") != std::string::npos ||
-          e.text.find("std::ostream") != std::string::npos) {
-        needsIostream = true;
-        break;
-      }
-    }
-    if (needsIostream) addHeaderInclude(SM, "iostream");
-    if (edits_->empty() && err_) {
-      *err_ = "no matching target found";
-    }
+    finalizeEdits(getCompilerInstance().getSourceManager(), args_, col_,
+                  edits_, err_);
     // Begin 到此刻 = 主文件解析 + AST 匹配 + edit 收集
     if (g_timer) g_timer->mark("parse+match");
   }
 
  private:
-  // 去掉单行里的 // 与 /* */ 注释（跨行块注释状态经 inBlock 传递），保留
-  // 字符串/字符字面量内容，避免字面量里的注释记号被误判。供识别"真实代码行"。
-  static std::string stripLineComments(StringRef line, bool &inBlock) {
-    std::string out;
-    size_t i = 0, n = line.size();
-    while (i < n) {
-      if (inBlock) {
-        size_t close = line.find("*/", i);
-        if (close == StringRef::npos) {
-          i = n;
-        } else {
-          inBlock = false;
-          i = close + 2;
-        }
-        continue;
-      }
-      char c = line[i];
-      if (c == '/' && i + 1 < n && line[i + 1] == '/') break;
-      if (c == '/' && i + 1 < n && line[i + 1] == '*') {
-        inBlock = true;
-        i += 2;
-        continue;
-      }
-      if (c == '"' || c == '\'') {
-        char q = c;
-        out += c;
-        ++i;
-        while (i < n) {
-          if (line[i] == '\\' && i + 1 < n) {
-            out += line[i];
-            out += line[i + 1];
-            i += 2;
-            continue;
-          }
-          out += line[i];
-          if (line[i] == q) {
-            ++i;
-            break;
-          }
-          ++i;
-        }
-        continue;
-      }
-      out += c;
-      ++i;
-    }
-    return out;
-  }
-
-  // 头文件 include edit：主文件已含该 include 则跳过（幂等）；否则插到
-  // **文件头 include 块**的最后一条 #include 之后（头部无 include 时插到
-  // 文件开头）。真实工程回归（skia SkFontMgr_win_dw.cpp）：EOF 处还有一条
-  // #include（供内联定义用），若取全文件最后一条 include，自动补的
-  // <iostream> 会落在所有代码之后，apply 后编译不过、幂等检查也随之失败。
-  // 因此只统计第一条真实代码行之前的 include；注释/预处理行不算代码
-  // （带块注释与字符串字面量状态跟踪）。行尾列语义与观测插入一致
-  // （col = 行长+1，插在换行符之前）。
-  void addHeaderInclude(SourceManager &SM, const std::string &header) {
-    const FileID fid = SM.getMainFileID();
-    StringRef buf = SM.getBufferData(fid);
-    bool has = false, anyInc = false;
-    size_t lastIncEnd = 0, pos = 0;
-    bool inBlock = false, seenCode = false;
-    for (;;) {
-      size_t nl = buf.find('\n', pos);
-      size_t end = (nl == StringRef::npos) ? buf.size() : nl;
-      StringRef line = buf.slice(pos, end);
-      std::string code = stripLineComments(line, inBlock);
-      StringRef t = StringRef(code).trim();
-      if (t.starts_with("#")) {
-        if (t.drop_front(1).ltrim(" \t").starts_with("include")) {
-          if (t.find(header) != StringRef::npos) has = true;
-          if (!seenCode) {
-            lastIncEnd = end;
-            anyInc = true;
-          }
-        }
-      } else if (!t.empty()) {
-        seenCode = true;
-      }
-      if (nl == StringRef::npos) break;
-      pos = nl + 1;
-    }
-    if (has) return;
-    TextEdit e;  // file 留空 = 主文件：保持单文件输出协议不变成数组
-    if (anyInc) {
-      SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
-          static_cast<int>(lastIncEnd));
-      if (!at.isValid()) return;
-      e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
-      e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
-      e.text = "\n#include <" + header + "> // [obs-auto]";
-    } else {
-      e.start.line = 1;
-      e.start.col = 1;
-      e.text = "#include <" + header + "> // [obs-auto]\n";
-    }
-    e.end = e.start;
-    edits_->push_back(e);
-  }
-
   const CliArgs &args_;
   std::vector<TextEdit> *edits_;
   std::string *err_;
@@ -1138,6 +1223,40 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
   return out;
 }
 
+// ClangTool 执行路径（CLI 主路径；会话路径在 ASTUnit 构建失败时兜底，
+// 诊断行为与 CLI 完全一致）。adjuster 管线：sanitize + PCH 装载 + debug。
+int runToolOnDb(CompilationDatabase &db,
+                const std::vector<std::string> &sources, const CliArgs &args,
+                const std::string &rd, const PchPaths &pcp, bool withPch,
+                std::vector<TextEdit> *edits, std::string *err) {
+  ClangTool tool(db, sources);
+  tool.appendArgumentsAdjuster(
+      [rd, withPch, &pcp](const CommandLineArguments &a, StringRef fn) {
+        auto out = sanitizeCompileArgs(a, fn, rd, "");
+        if (withPch) {
+          // cc1 级 -include-pch（ImplicitPCHInclude）：PCH 在 TU 开头装载，
+          // 主文件指令层重放（宏同值重定义、头文件 guard 跳过）语义等价。
+          out.push_back("-Xclang");
+          out.push_back("-include-pch");
+          out.push_back("-Xclang");
+          out.push_back(pcp.pch);
+        }
+        if (std::getenv("LOGCOMMENTER_DEBUG")) {
+          std::error_code ec;
+          std::string hdr = rd + "/include/stddef.h";
+          std::fprintf(stderr,
+                       "[logc] resource-dir=%s clang=%s stddef=%s pch=%s\n",
+                       rd.c_str(), CLANG_VERSION_STRING,
+                       std::filesystem::exists(hdr, ec) ? "yes" : "no",
+                       withPch ? pcp.pch.c_str() : "(none)");
+          out.push_back("-v");  // 打印 clang 实际 include 搜索路径
+        }
+        return out;
+      });
+  EngineFactory factory(args, edits, err);
+  return tool.run(&factory);
+}
+
 // ---- 编译参数缺失降级（规划 §6.1）----
 // 查不到 compile_commands 条目时没有可靠编译参数，无法正确解析 AST；降级为
 // “仅插入模板日志 + 提示”，不中断操作（CLI 仍退出 0，插件仍可 applyEdit）：
@@ -1271,12 +1390,311 @@ bool templateFallback(const CliArgs &args, std::vector<TextEdit> *edits,
   return true;
 }
 
+// 多目标降级（MCP vars[]/positions[]）：逐目标走单目标文本降级再合并。
+// positions 优先（与 AST 路径语义一致）。CLI 单目标直接走 templateFallback。
+bool fallbackMulti(const CliArgs &args, std::vector<TextEdit> *edits,
+                   std::string *err) {
+  if (args.vars.size() <= 1 && args.positions.size() <= 1)
+    return templateFallback(args, edits, err);
+  bool anyOk = false;
+  std::string lastErr;
+  if (!args.positions.empty()) {
+    for (const auto &lc : args.positions) {
+      CliArgs per = args;
+      per.var.clear();
+      per.vars.clear();
+      per.line = lc.first;
+      per.col = lc.second;
+      per.positions = {lc};
+      std::string e;
+      if (templateFallback(per, edits, &e)) anyOk = true;
+      else lastErr = e;
+    }
+  } else {
+    for (const std::string &v : args.vars) {
+      CliArgs per = args;
+      per.var = v;
+      per.vars = {v};
+      per.line = per.col = -1;
+      per.positions.clear();
+      std::string e;
+      if (templateFallback(per, edits, &e)) anyOk = true;
+      else lastErr = e;
+    }
+  }
+  if (!anyOk && err) *err = lastErr;
+  return anyOk;
+}
+
+}  // namespace
+
+// ---------------- MCP 服务会话：索引常驻 + AST 缓存（LRU） ----------------
+// 只持有探查过的 TU 的 AST（ASTUnit 保活 CompilerInstance 全套），不持
+// 未探查文件、不做后台任务。缓存键 = 文件绝对路径 + 清洗后编译参数哈希 +
+// 主文件 mtime/size；任一变化即重建。clang 无增量 Sema：文件改后必须重
+// parse（clangd 同模型），缓存命中只省"未改文件反复查"的解析。
+struct EngineSession {
+  std::map<std::string, CompileIndex> indexes;  // key: db 绝对路径
+  struct CachedAst {
+    std::string fileKey;
+    std::string argsKey;
+    long long mtime = 0;  // last_write_time epoch count
+    long long size = -1;
+    IntrusiveRefCntPtr<DiagnosticsEngine> diags;  // 生命周期须长于 unit
+    std::unique_ptr<ASTUnit> unit;
+  };
+  std::list<CachedAst> lru;  // front = 最近使用
+  size_t cap = 8;            // LOGC_AST_CACHE_MAX 可覆盖（0 = 禁用 AST 缓存）
+};
+
+EngineSession *createEngineSession() {
+  auto *s = new EngineSession();
+  if (const char *e = std::getenv("LOGC_AST_CACHE_MAX")) {
+    long v = std::strtol(e, nullptr, 10);
+    if (v >= 0) s->cap = static_cast<size_t>(v);
+  }
+  return s;
+}
+void destroyEngineSession(EngineSession *s) { delete s; }
+
+namespace {
+
+// 在（缓存的或新建的）AST 上跑 matcher 并产出 TextEdit。CLI 路径经
+// EngineAction::EndSourceFileAction 走同一 finalizeEdits，输出字节级一致。
+void matchAndFinalize(ASTContext &Ctx, SourceManager &SM, const CliArgs &args,
+                      std::vector<TextEdit> *edits, std::string *err) {
+  Collector col;
+  Observer obs(args, &col);
+  MatchFinder mf;
+  setupMatchers(mf, obs, args);
+  mf.matchAST(Ctx);
+  finalizeEdits(SM, args, col, edits, err);
+}
+
+bool runSessionEngine(EngineSession &S, const CliArgs &args,
+                      const std::string &compileJson,
+                      const std::string &exePath,
+                      std::vector<TextEdit> *edits, std::string *err,
+                      std::string *warn) {
+  namespace fs = std::filesystem;
+  if (args.file.empty()) {
+    if (err) *err = "missing --file";
+    return false;
+  }
+  PhaseTimer tm;
+  g_timer = &tm;
+  // 常驻索引：mtime+size 双检失效（与 CLI 同一套 loadCache/build 逻辑）。
+  std::string dbKey = fs::absolute(compileJson).generic_string();
+  CompileIndex &idx = S.indexes[dbKey];
+  std::string cache = compileJson + ".logc-idx";
+  if (idx.size() == 0 || idx.isStale()) {
+    if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
+      if (!idx.build(compileJson, err)) {
+        g_timer = nullptr;
+        return false;
+      }
+      idx.saveCache(cache);
+    }
+  }
+  tm.mark("index");
+  std::string entry;
+  bool found = idx.readEntry(args.file, &entry);
+  tm.mark("lookup");
+  if (!found) {
+    if (warn) {
+      *warn = "file not found in compile_commands: " + args.file +
+              "；已降级为模板日志（未做 AST 解析）";
+      if (args.friend_ && args.action == Action::kInject)
+        *warn += "；--friend 需要 AST，已忽略";
+    }
+    bool ok = fallbackMulti(args, edits, err);
+    tm.total();
+    g_timer = nullptr;
+    return ok;
+  }
+  // PCH 决策（与 CLI 一致）
+  std::string rd = findResourceDir(exePath, err);
+  PchPaths pcp;
+  bool usePch = false;
+  if (!std::getenv("LOGC_DISABLE_PCH")) {
+    std::string preamble = extractPreamble(readAllBytes(args.file));
+    if (!preamble.empty()) {
+      pcp = pchPathsFor(compileJson, entry, rd, preamble);
+      std::error_code ec;
+      if (fs::exists(pcp.pch, ec)) {
+        usePch = true;
+      } else if (!fs::exists(pcp.errorMarker, ec) && !pchBuildInFlight(pcp)) {
+        spawnDetachedPchBuild(exePath, args, compileJson);
+      }
+    }
+  }
+  tm.mark("pch-decide");
+  // 编译参数：单条 db → getCompileCommands → sanitize（复现 ClangTool 管线）。
+  std::string tmpDb = writeSingleEntryDb(entry);
+  if (tmpDb.empty()) {
+    if (err) *err = "cannot create temp compile db";
+    g_timer = nullptr;
+    return false;
+  }
+  std::string loadErr;
+  std::unique_ptr<CompilationDatabase> db =
+      JSONCompilationDatabase::loadFromFile(tmpDb, loadErr,
+                                            JSONCommandLineSyntax::AutoDetect);
+  if (!db) {
+    std::remove(tmpDb.c_str());
+    if (err) *err = "bad compile db: " + loadErr;
+    g_timer = nullptr;
+    return false;
+  }
+  std::vector<std::string> sources = {args.file};
+  std::vector<CompileCommand> cmds = db->getCompileCommands(args.file);
+  tm.mark("db-setup");
+  // 缓存键
+  std::string fileKey = fs::absolute(args.file).generic_string();
+  std::error_code ec;
+  auto ftime = fs::last_write_time(args.file, ec);
+  long long mtime = ec ? 0 : ftime.time_since_epoch().count();
+  long long fsize = ec ? -1 : static_cast<long long>(fs::file_size(args.file, ec));
+  std::string argsKey;
+  std::vector<std::string> argVec;
+  if (!cmds.empty()) {
+    argVec = sanitizeCompileArgs(cmds[0].CommandLine, args.file, rd, "");
+    std::string raw;
+    for (const auto &a : argVec) {
+      raw += a;
+      raw += '\x1f';
+    }
+    if (usePch) raw += pcp.pch;
+    char hk[32];
+    std::snprintf(hk, sizeof hk, "%016zx", std::hash<std::string>{}(raw));
+    argsKey = hk;
+  }
+  // LRU 查找（命中移到表头；键不符即作废）
+  EngineSession::CachedAst *hit = nullptr;
+  if (!argsKey.empty()) {
+    for (auto it = S.lru.begin(); it != S.lru.end(); ++it) {
+      if (it->fileKey != fileKey) continue;
+      if (it->argsKey == argsKey && it->mtime == mtime && it->size == fsize) {
+        S.lru.splice(S.lru.begin(), S.lru, it);
+        hit = &S.lru.front();
+      } else {
+        S.lru.erase(it);
+      }
+      break;
+    }
+  }
+  if (hit) {
+    matchAndFinalize(hit->unit->getASTContext(), hit->unit->getSourceManager(),
+                     args, edits, err);
+    tm.mark("ast-cache-hit");
+    std::remove(tmpDb.c_str());
+    tm.total();
+    g_timer = nullptr;
+    return true;
+  }
+  // 未命中：ASTUnit 保活解析（createInvocation 与 ClangTool 同一驱动管线）。
+  auto buildUnit = [&](bool withPch,
+                       IntrusiveRefCntPtr<DiagnosticsEngine> *diagsOut)
+      -> std::unique_ptr<ASTUnit> {
+    std::vector<std::string> av = argVec;
+    if (withPch) {
+      av.push_back("-Xclang");
+      av.push_back("-include-pch");
+      av.push_back("-Xclang");
+      av.push_back(pcp.pch);
+    }
+    if (std::getenv("LOGCOMMENTER_DEBUG")) av.push_back("-v");
+    std::vector<const char *> ptrs;
+    for (const auto &a : av) ptrs.push_back(a.c_str());
+    auto diagOpts = std::make_shared<DiagnosticOptions>();
+    // 必须挂 DiagnosticConsumer：驱动管线（createInvocation）就会发诊断，
+    // 无 client 直接断言崩溃（getClient() && "DiagnosticClient not set!"）。
+    // consumer 必须堆分配且交给引擎持有（ShouldOwnClient 默认 true）：
+    // ASTUnit 的 ConfigureDiags 会 setClient(new FilterAndStore...) 并
+    // delete 旧 owned client——给静态对象会堆损坏（0xC0000374）。
+    // 错误经 CaptureDiagsKind::All 存进 ASTUnit，hasErrorOccurred 判定不受影响。
+    IntrusiveRefCntPtr<DiagnosticsEngine> diags(new DiagnosticsEngine(
+        llvm::makeIntrusiveRefCnt<DiagnosticIDs>(), *diagOpts,
+        new IgnoringDiagConsumer));
+    diags->setIgnoreAllWarnings(true);
+    CreateInvocationOptions opts;
+    opts.Diags = diags;
+    std::unique_ptr<CompilerInvocation> inv = createInvocation(ptrs, opts);
+    if (!inv) return nullptr;
+    inv->getFrontendOpts().ProgramAction = frontend::ParseSyntaxOnly;
+    inv->getFrontendOpts().OutputFile.clear();
+    IntrusiveRefCntPtr<FileManager> fm = llvm::makeIntrusiveRefCnt<FileManager>(
+        inv->getFileSystemOpts(), llvm::vfs::getRealFileSystem());
+    auto pchOps = std::make_shared<PCHContainerOperations>();
+    auto unit = ASTUnit::LoadFromCompilerInvocation(
+        std::shared_ptr<CompilerInvocation>(std::move(inv)), pchOps, diagOpts,
+        diags, fm, /*OnlyLocalDecls=*/false, CaptureDiagsKind::All,
+        /*PrecompilePreambleAfterNParses=*/0, TU_Complete,
+        /*CacheCodeCompletionResults=*/false,
+        /*IncludeBriefCommentsInCodeCompletion=*/false,
+        /*UserFilesAreVolatile=*/false);
+    if (unit && unit->getDiagnostics().hasErrorOccurred()) unit.reset();
+    *diagsOut = diags;
+    return unit;
+  };
+  bool pchDropped = false;
+  IntrusiveRefCntPtr<DiagnosticsEngine> diags;
+  std::unique_ptr<ASTUnit> unit;
+  if (!argVec.empty()) {
+    unit = buildUnit(usePch, &diags);
+    if (!unit && usePch) {
+      // PCH 与当前状态不符：弃缓存裸解析重试（与 CLI 一致）。
+      fs::remove_all(pcp.dir, ec);
+      pchDropped = true;
+      unit = buildUnit(false, &diags);
+    }
+  }
+  if (unit) {
+    EngineSession::CachedAst *cached = nullptr;
+    if (S.cap > 0) {
+      S.lru.push_front(EngineSession::CachedAst{
+          fileKey, argsKey, mtime, fsize, diags, std::move(unit)});
+      while (S.lru.size() > S.cap) S.lru.pop_back();
+      cached = &S.lru.front();
+    }
+    ASTUnit &u = cached ? *cached->unit : *unit;
+    matchAndFinalize(u.getASTContext(), u.getSourceManager(), args, edits, err);
+    tm.mark("parse+match");
+    std::remove(tmpDb.c_str());
+    tm.total();
+    g_timer = nullptr;
+    return true;
+  }
+  // ASTUnit 构建失败（解析错误/invocation 失败）：回退 ClangTool 路径，
+  // 诊断行为与 CLI 完全一致（含 PCH 不符重试）。
+  const bool toolPch = usePch && !pchDropped;
+  int rc = runToolOnDb(*db, sources, args, rd, pcp, toolPch, edits, err);
+  if (rc != 0 && toolPch) {
+    if (edits) edits->clear();
+    if (err) err->clear();
+    fs::remove_all(pcp.dir, ec);
+    rc = runToolOnDb(*db, sources, args, rd, pcp, false, edits, err);
+  }
+  std::remove(tmpDb.c_str());
+  tm.mark("teardown");
+  tm.total();
+  g_timer = nullptr;
+  if (rc != 0 && err && err->empty()) {
+    *err = "clang tool failed with code " + std::to_string(rc);
+  }
+  return rc == 0;
+}
+
 }  // namespace
 
 bool runClangEngine(const CliArgs &args, const std::string &compileJson,
                     const std::string &exePath,
                     std::vector<TextEdit> *edits, std::string *err,
-                    std::string *warn) {
+                    std::string *warn, EngineSession *session) {
+  if (session) {
+    return runSessionEngine(*session, args, compileJson, exePath, edits, err,
+                            warn);
+  }
   if (args.file.empty()) {
     if (err) *err = "missing --file";
     return false;
@@ -1302,7 +1720,7 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
       if (args.friend_ && args.action == Action::kInject)
         *warn += "；--friend 需要 AST，已忽略";
     }
-    return templateFallback(args, edits, err);
+    return fallbackMulti(args, edits, err);
   }
   // ---- PCH 决策 ----
   // 缓存命中 → 本次即加速（-Xclang -include-pch，对 cl/gcc 驱动模式通用）；
@@ -1345,42 +1763,14 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
   // 静态链接的 clang 无系统 resource-dir（编译期默认路径只在构建机上存在）。
   // 内置头（stddef.h 等）只从 <resource-dir>/include 查找，-isystem 对它们无效，
   // 因此 -resource-dir 必须指向直接包含 include/ 的版本目录（见 findResourceDir）。
-  auto runTool = [&](bool withPch) {
-    ClangTool tool(*db, sources);
-    tool.appendArgumentsAdjuster(
-        [rd, withPch, &pcp](const CommandLineArguments &a, StringRef fn) {
-          auto out = sanitizeCompileArgs(a, fn, rd, "");
-          if (withPch) {
-            // cc1 级 -include-pch（ImplicitPCHInclude）：PCH 在 TU 开头装载，
-            // 主文件指令层重放（宏同值重定义、头文件 guard 跳过）语义等价。
-            out.push_back("-Xclang");
-            out.push_back("-include-pch");
-            out.push_back("-Xclang");
-            out.push_back(pcp.pch);
-          }
-          if (std::getenv("LOGCOMMENTER_DEBUG")) {
-            std::error_code ec;
-            std::string hdr = rd + "/include/stddef.h";
-            std::fprintf(stderr,
-                         "[logc] resource-dir=%s clang=%s stddef=%s pch=%s\n",
-                         rd.c_str(), CLANG_VERSION_STRING,
-                         std::filesystem::exists(hdr, ec) ? "yes" : "no",
-                         withPch ? pcp.pch.c_str() : "(none)");
-            out.push_back("-v");  // 打印 clang 实际 include 搜索路径
-          }
-          return out;
-        });
-    EngineFactory factory(args, edits, err);
-    return tool.run(&factory);
-  };
-  int rc = runTool(usePch);
+  int rc = runToolOnDb(*db, sources, args, rd, pcp, usePch, edits, err);
   if (rc != 0 && usePch) {
     // PCH 与当前状态不符（依赖头被改、缓存损坏）：弃缓存，裸解析重试一次。
     if (edits) edits->clear();
     if (err) err->clear();
     std::error_code ec;
     std::filesystem::remove_all(pcp.dir, ec);
-    rc = runTool(false);
+    rc = runToolOnDb(*db, sources, args, rd, pcp, false, edits, err);
   }
   std::remove(tmpDb.c_str());
   tm.mark("teardown");

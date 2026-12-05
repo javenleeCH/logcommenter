@@ -180,3 +180,12 @@ jobs:
             python3 tools/e2e_bgroup.py "$EXE"
           fi
         shell: bash
+
+      # MCP 服务模式（双平台）：stdio JSON-RPC 协议 / AST 缓存命中省时 /
+      # 多目标单趟 / write+strip 闭环 / 错误协议（tools/e2e_mcp.py）
+      - name: E2E MCP mode (protocol + AST cache)
+        run: |
+          BD="${{ matrix.build_dir }}"
+          python3 tools/e2e_mcp.py "$BD/${{ matrix.exe }}" \
+            src/sample.cpp "$BD/compile_commands.json"
+        shell: bash

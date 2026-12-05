@@ -27,6 +27,7 @@ add_library(logcommenter_core
   src/logengine/preamble.cpp
   src/logengine/file_apply.cpp
   src/logengine/strip.cpp
+  src/logengine/json.cpp
 )
 target_include_directories(logcommenter_core PUBLIC src)
 
@@ -41,6 +42,7 @@ add_executable(logcommenter_tests
   tests/test_preamble.cpp
   tests/test_file_apply.cpp
   tests/test_strip.cpp
+  tests/test_json.cpp
 )
 target_link_libraries(logcommenter_tests PRIVATE logcommenter_core)
 add_test(NAME core_tests COMMAND logcommenter_tests)
@@ -63,7 +65,9 @@ if(LOGCOMMENTER_BUILD_AST)
 
   add_library(logcommenter_engine
     src/clang/engine_clang.cpp
-    src/clang/type_format.cpp)
+    src/clang/type_format.cpp
+    src/clang/ops.cpp
+    src/clang/mcp_server.cpp)
   target_include_directories(logcommenter_engine PRIVATE
     ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS} src)
   target_compile_definitions(logcommenter_engine PRIVATE
@@ -71,7 +75,7 @@ if(LOGCOMMENTER_BUILD_AST)
     LOGC_LLVM_BIN_DIR="${LOGC_LLVM_BIN_DIR}")
   # 静态库依赖通过 imported targets 传递（ClangConfig 已配置好头目录/依赖/系统库）。
   target_link_libraries(logcommenter_engine PUBLIC logcommenter_core
-    clangTooling clangASTMatchers clangRewrite clangFrontend
+    clangTooling clangASTMatchers clangRewrite clangFrontend clangDriver
     clangSerialization clangAST clangBasic clangLex)
 
   add_executable(logcommenter src/main.cpp)

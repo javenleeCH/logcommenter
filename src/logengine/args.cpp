@@ -88,6 +88,8 @@ CliArgs parseArgs(int argc, const char **argv) {
       a.friend_ = true;
     } else if (arg == "--write") {
       a.write = true;
+    } else if (arg == "--mcp") {
+      a.mcp = true;
     } else if (arg == "--logc-internal-pch") {
       a.internalPch = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -97,6 +99,9 @@ CliArgs parseArgs(int argc, const char **argv) {
       return a;
     }
   }
+  // CLI 单目标同步进多目标集合：引擎统一按 vars/positions 匹配。
+  if (!a.var.empty()) a.vars.push_back(a.var);
+  if (a.line > 0) a.positions.emplace_back(a.line, a.col);
   return a;
 }
 

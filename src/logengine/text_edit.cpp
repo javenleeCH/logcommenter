@@ -5,22 +5,6 @@
 
 namespace logc {
 
-std::string jsonEscape(const std::string &s) {
-  std::string out;
-  out.reserve(s.size() + 16);
-  for (char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default: out += c;
-    }
-  }
-  return out;
-}
-
 namespace {
 // 渲染单个 edit 对象（不含分组 file 字段）
 std::string editJson(const TextEdit &e) {

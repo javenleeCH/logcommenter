@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "json.h"  // jsonEscape（唯一定义在 json.cpp，MCP 协议共用）
+
 namespace logc {
 
 // 1-based 行列（与 VSCode 一致）
@@ -30,8 +32,5 @@ struct TextEdit {
 // 手写 JSON，无第三方依赖；text 内的 " 与 \ 会转义。
 std::string editsToJson(const std::string &file,
                         const std::vector<TextEdit> &edits);
-
-// 单条 JSON 字符串值转义
-std::string jsonEscape(const std::string &s);
 
 }  // namespace logc

@@ -37,7 +37,20 @@
 ## 产品与技术约束（源自 docs/PRODUCT_TECH_PLAN.md，改动不得违背）
 
 - 分层：VSCode 插件薄壳（选区/右键/applyEdit）→ 短生命周期 CLI（起→解析→返回→退出）
-  → LogEngine。不 fork clangd、不常驻进程、不与 clangd 抢内存。
+  → LogEngine。不 fork clangd、不与 clangd 抢内存。**默认不常驻**；`--mcp` 是调用方
+  显式 opt-in 的服务模式（见下），CLI 形态与进程生命周期不变。
+- `--mcp`（MCP stdio 服务模式，省 parse+match）：JSON-RPC 2.0 按行分帧，stdout 只承载
+  协议消息（日志/计时走 stderr）；三个 tool inject/comment/strip 参数镜像 CLI，返回同一
+  TextEdit JSON。会话常驻 compile_commands 索引 + 探查过 TU 的 ASTUnit 缓存（LRU，
+  默认 8，`LOGC_AST_CACHE_MAX` 可调，0=禁用）；缓存键 = 文件绝对路径 + 清洗后编译参数
+  哈希 + 主文件 mtime/size，任一变化即重建（clang 无增量 Sema，与 clangd 同模型）。
+  命中只重跑 matcher（setupMatchers/finalizeEdits 与 CLI 的 EngineAction 共用，输出
+  字节级一致）；ASTUnit 构建失败回退 ClangTool 路径。inject 支持多目标 vars[]/
+  positions[]（positions 优先）单趟产出；CLI 单 --var/--position 由 parseArgs 同步进
+  集合，引擎统一按集合匹配。实现 src/clang/mcp_server.{h,cpp} + ops.{h,cpp}（comment
+  批量/strip 与 CLI 共用）+ logengine/json.{h,cpp}（协议 JSON，纯逻辑有单测）。
+  回归：tools/e2e_mcp.py（CI ast job 双平台：协议/缓存命中省时/多目标/write+strip
+  闭环/错误协议）。改会话路径后必跑 e2e_mcp + e2e_apply_check + e2e_bgroup。
 - CLI 默认只输出 1-based JSON TextEdit、不回写文件；落地与否由调用方 applyEdit 决定。
   显式传 --write 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与
   applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、start<end
@@ -172,6 +185,14 @@
   `CI.getDiagnostics().setIgnoreAllWarnings(true)`（LLVM 23 的 -w 等价物，仅
   Warning 级；Error/Fatal 保留——解析失败必须能诊断），clang 对被分析源码的
   -Wdeprecated/-Wunused 等噪声不进 stderr。LLVM 23 无 setSuppressAllWarnings。
+- **MCP 会话路径的 DiagnosticsEngine 两个坑**（ASTUnit 保活解析，buildUnit）：
+  1. 必须挂 DiagnosticConsumer——驱动管线 createInvocation 就会发诊断，无 client
+     直接断言崩溃（`getClient() && "DiagnosticClient not set!"`，0xC0000409）。
+  2. consumer 必须**堆分配且交给引擎持有**（构造第 4 参 ShouldOwnClient 默认
+     true）：ASTUnit 的 ConfigureDiags 会 `setClient(new FilterAndStore...)` 并
+     delete 旧 owned client——传静态/栈对象会被 delete，堆损坏（0xC0000374）。
+     错误判定不受影响：CaptureDiagsKind::All 把诊断存进 ASTUnit，
+     hasErrorOccurred 照常工作。
 - 想单步进入 LLVM/Clang 库内部：`./build.sh debug`（或手动下载 `.toolchain-debug` 并以
   `unix-default-debug` / `windows-msvc-debug` preset 以 Debug 编译）。普通断点只在自己代码里时，release 版即可。
 - debug asset 内附带完整 LLVM 源码树 `.toolchain-debug/llvm-src`（调试符号记录的是编译机
@@ -202,10 +223,16 @@
   形参不属于任何 FunctionDecl，`getParentFunctionOrMethod()` 返回 null，
   `dyn_cast<FunctionDecl>(null DeclContext*)` 直接解引用崩溃（0xC0000005）。
   必须 `dyn_cast_or_null`。回归：`tests/e2e/noise_sample.cpp`（e2e_bgroup G 组）。
-- 注入插入点 = 声明语句（DeclStmt，含 `;`）之后；for/if/switch/while 头部声明插到
-  复合语句体开头，体无大括号则放弃。TextEdit 语义：纯插入在 (line,col) 字符之前
+- 注入插入点 = 声明语句（DeclStmt，含 `;`）之后 + **行尾收敛**
+  （`skipTrailingCommentAndSpace`：跳过行尾空白/注释，插到换行符之前）——
+  行尾注释/空白留在原声明行，观测行不带走它们，strip 才能字节级还原
+  （行尾注释曾被带到观测行上随 strip 丢失，已修；块注释可跨行跳到 `*/` 后；
+  后面是真实代码（同行人另一条语句）时保持旧插入点，同行后续代码被带走
+  属既有限制，罕见）。for/if/switch/while 头部声明插到复合语句体开头，
+  体无大括号则放弃。TextEdit 语义：纯插入在 (line,col) 字符之前
   （1-based，col=行长+1 为行尾）。**改插入逻辑后必须跑 `tools/e2e_apply_check.py`**
   （应用 edit 后源码仍可解析 + 幂等）——CI 只 grep JSON 文本时，插入点落在 token
-  中间的缺陷曾漏网（"42" 被劈成两半）。
+  中间的缺陷曾漏网（"42" 被劈成两半）。行尾注释回归：bgroup M 组 fixture
+  （total 行带 `// keep-me`）与 e2e_mcp P6（sample.cpp 副本）。
 - 多行 `--comment`：流式日志逐层上溯取整条 operator<< 链，语句覆盖的每一行行首
   都插 `// `；局限：跨行字符串字面量内部也会被插注释（罕见，接受）。

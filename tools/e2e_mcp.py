@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""MCP 模式 E2E：stdio JSON-RPC 协议 + AST 缓存命中省时 + 多目标单趟解析
++ write/strip 闭环 + 错误协议。
+
+覆盖场景：
+  P1. initialize / notifications/initialized / ping / tools/list（三个 tool）
+  P2. inject(var)：产出 TextEdit；同一文件第二次调用必须命中 AST 缓存
+      （LOGC_TIMING 的 ast-cache-hit 标记），输出字节级一致且显著更快
+  P3. inject(vars[])：多变量单趟解析（一次 parse+match 产出全部 edit）
+  P4. inject(positions[])：多位置单趟解析
+  P5. comment：sample.cpp 的 pengtest 日志被注释
+  P6. write=true 闭环（临时副本）：inject 落盘 → 重复 inject 幂等（0 新 edit，
+      文件 mtime 变化必须使缓存失效重 parse）→ strip 落盘字节级还原
+  P7. 错误协议：缺参 -32602 / 未知 tool -32602 / 未知 method -32601 /
+      畸形 JSON -32700；stdin EOF 退出码 0
+
+用法: e2e_mcp.py <logcommenter> <source.cpp> <compile_commands.json>
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+def fail(msg):
+    sys.exit("FAIL: " + msg)
+
+
+class McpClient:
+    def __init__(self, exe):
+        self.proc = subprocess.Popen(
+            [exe, "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            env=dict(os.environ, LOGC_DISABLE_PCH="1", LOGC_TIMING="1"))
+        self.stderr_lines = []
+        self._t = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._t.start()
+        self._id = 0
+
+    def _drain_stderr(self):
+        for line in self.proc.stderr:
+            self.stderr_lines.append(line.rstrip("\n"))
+
+    def send(self, obj):
+        self.proc.stdin.write(json.dumps(obj) + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method, params=None):
+        self._id += 1
+        rid = self._id
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                fail("server closed stdout while waiting for %s" % method)
+            resp = json.loads(line)
+            if resp.get("id") == rid:
+                return resp
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+
+    def call_tool(self, name, arguments):
+        return self.request("tools/call", {"name": name, "arguments": arguments})
+
+    def tool_json(self, resp):
+        if "error" in resp:
+            fail("tool error: %s" % resp["error"])
+        r = resp["result"]
+        if r.get("isError"):
+            fail("tool isError: %s" % r["content"])
+        return json.loads(r["content"][0]["text"])
+
+    def close(self):
+        self.proc.stdin.close()
+        rc = self.proc.wait(timeout=30)
+        self._t.join(timeout=5)
+        return rc
+
+
+def edits_of(d):
+    # 单文件对象协议 {file, edits}；跨文件数组协议此处不出现
+    if isinstance(d, list):
+        return [e for g in d for e in g["edits"]]
+    return d["edits"]
+
+
+def main():
+    exe, src, cc = (os.path.abspath(x) for x in sys.argv[1:4])
+    c = McpClient(exe)
+
+    # P1 握手与 tool 清单
+    r = c.request("initialize", {"protocolVersion": "2024-11-05",
+                                 "capabilities": {},
+                                 "clientInfo": {"name": "e2e", "version": "0"}})
+    res = r.get("result", {})
+    if res.get("protocolVersion") != "2024-11-05":
+        fail("initialize protocolVersion: %s" % res)
+    if res.get("serverInfo", {}).get("name") != "logcommenter":
+        fail("initialize serverInfo: %s" % res)
+    c.notify("notifications/initialized")
+    if "result" not in c.request("ping"):
+        fail("ping after initialized notification")
+    tools = c.request("tools/list")["result"]["tools"]
+    names = {t["name"] for t in tools}
+    if names != {"inject", "comment", "strip"}:
+        fail("tools/list: %s" % names)
+    for t in tools:
+        if "inputSchema" not in t:
+            fail("tool %s missing inputSchema" % t["name"])
+    print("P1 initialize/tools-list OK")
+
+    # P2 AST 缓存：同文件同参数第二次调用必须命中且输出一致
+    inj = {"file": src, "compile_commands": cc, "var": "total"}
+    t0 = time.perf_counter()
+    d1 = c.tool_json(c.call_tool("inject", inj))
+    t1 = time.perf_counter() - t0
+    if not edits_of(d1):
+        fail("inject(var) produced no edits")
+    t0 = time.perf_counter()
+    resp2 = c.call_tool("inject", inj)
+    t2 = time.perf_counter() - t0
+    d2 = c.tool_json(resp2)
+    if json.dumps(d1, sort_keys=True) != json.dumps(d2, sort_keys=True):
+        fail("cache-hit output differs from first parse")
+    hits = [l for l in c.stderr_lines if "ast-cache-hit" in l]
+    if not hits:
+        fail("no ast-cache-hit timing marker; stderr:\n" +
+             "\n".join(c.stderr_lines))
+    if t2 > t1:
+        fail("cache hit not faster: cold %.3fs vs hit %.3fs" % (t1, t2))
+    print("P2 ast-cache-hit OK (cold %.3fs -> hit %.3fs)" % (t1, t2))
+
+    # P3 多变量单趟：total/cfg/name 三个目标一次引擎执行全部产出
+    # （复用 P2 的缓存 AST 时走 ast-cache-hit，同样只跑一趟 matcher）
+    def passes():
+        return sum(1 for l in c.stderr_lines
+                   if "parse+match" in l or "ast-cache-hit" in l)
+    before = passes()
+    d3 = c.tool_json(c.call_tool(
+        "inject", {"file": src, "compile_commands": cc,
+                   "vars": ["total", "cfg", "name"]}))
+    e3 = edits_of(d3)
+    if len(e3) != 3:
+        fail("vars[] expected 3 edits, got %d: %s" % (len(e3), e3))
+    texts = " ".join(e["text"] for e in e3)
+    if "total=" not in texts or "(ptr)" not in texts:
+        fail("vars[] edits missing targets: %s" % texts)
+    after = passes()
+    if after - before != 1:
+        fail("vars[] should run one engine pass, got %d" % (after - before))
+    print("P3 multi-vars single-pass OK")
+
+    # P4 多位置单趟：10:8（total 声明）+ 14:12（total 引用）→ 去重后 1 条；
+    #    换 11:10（cfg 声明）凑两个不同变量
+    d4 = c.tool_json(c.call_tool(
+        "inject", {"file": src, "compile_commands": cc,
+                   "positions": ["10:8", "11:10"]}))
+    e4 = edits_of(d4)
+    if len(e4) != 2:
+        fail("positions[] expected 2 edits, got %d: %s" % (len(e4), e4))
+    print("P4 multi-positions OK")
+
+    # P5 comment
+    d5 = c.tool_json(c.call_tool("comment", {"file": src,
+                                             "compile_commands": cc}))
+    if not any(e["text"] == "// " for e in edits_of(d5)):
+        fail("comment produced no '// ' edits: %s" % d5)
+    print("P5 comment OK")
+
+    # P6 write 闭环（临时副本，不动真实源码）。sample.cpp 的 total 声明行
+    # 带行尾注释——插入点行尾收敛后注释留在原行，strip 字节级还原必须成立。
+    tmp = tempfile.mkdtemp(prefix="logc_mcp_e2e_")
+    try:
+        copy = os.path.join(tmp, "mcp_sample.cpp")
+        shutil.copyfile(src, copy)
+        original = open(copy, "rb").read()
+        cc_entries = json.load(open(cc, encoding="utf-8"))
+        entry = next(e for e in cc_entries
+                     if e["file"].replace("\\", "/").endswith("sample.cpp"))
+        entry = dict(entry)
+        entry["file"] = copy.replace("\\", "/")
+        # command 里的源文件 token 必须整体换成副本路径（引擎按 basename
+        # 保留 command 自带源 token，只换 basename 会指向不存在的文件）
+        entry["command"] = entry["command"].replace(
+            src, copy).replace(src.replace("\\", "/"), copy.replace("\\", "/"))
+        cc_copy = os.path.join(tmp, "compile_commands.json")
+        json.dump([entry], open(cc_copy, "w", encoding="utf-8"))
+
+        w = c.tool_json(c.call_tool(
+            "inject", {"file": copy, "compile_commands": cc_copy,
+                       "var": "total", "write": True}))
+        if not edits_of(w):
+            fail("write inject produced no edits")
+        if open(copy, "rb").read() == original:
+            fail("write=true did not modify the file")
+        # 幂等：文件已变（mtime/size 变化必须使 AST 缓存失效），重注入 0 新 edit
+        w2 = c.tool_json(c.call_tool(
+            "inject", {"file": copy, "compile_commands": cc_copy,
+                       "var": "total", "write": True}))
+        if edits_of(w2):
+            fail("idempotency broken after write: %s" % w2)
+        # strip 落盘 → 字节级还原
+        s = c.tool_json(c.call_tool("strip", {"file": copy, "write": True}))
+        if not edits_of(s):
+            fail("strip produced no edits")
+        if open(copy, "rb").read() != original:
+            fail("strip did not restore original bytes")
+        print("P6 write/idempotent/strip-restore OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # P7 错误协议
+    r = c.call_tool("inject", {"compile_commands": cc})
+    if r.get("error", {}).get("code") != -32602:
+        fail("missing file should be -32602: %s" % r)
+    r = c.call_tool("nope", {"file": src})
+    if r.get("error", {}).get("code") != -32602:
+        fail("unknown tool should be -32602: %s" % r)
+    r = c.request("no/such/method")
+    if r.get("error", {}).get("code") != -32601:
+        fail("unknown method should be -32601: %s" % r)
+    c.send("{not json\n")
+    line = c.proc.stdout.readline()
+    r = json.loads(line)
+    if r.get("error", {}).get("code") != -32700:
+        fail("malformed JSON should be -32700: %s" % r)
+    print("P7 error protocol OK")
+
+    rc = c.close()
+    if rc != 0:
+        fail("server exit code %d on stdin EOF" % rc)
+    print("E2E MCP (protocol/ast-cache/multi-target/write-strip) OK")
+
+
+if __name__ == "__main__":
+    main()

@@ -354,9 +354,11 @@ def main():
     # M) --strip 闭环：注入 → strip 后字节级还原原文件；无需 compile_commands；
     #    重复 strip 幂等；目录形态输出跨文件数组且干净文件不受影响。
     ssrc = os.path.join(e2e_dir, "strip_sample.cpp")
+    # total 行带行尾注释：插入点必须行尾收敛（注释留在原行），
+    # 否则 strip 整行删除会带走原注释，字节级还原失败
     orig_bytes = ("#include <iostream>\n"
                   "int main() {\n"
-                  "  int total = 42;\n"
+                  "  int total = 42;  // keep-me\n"
                   "  double rate = 0.5;\n"
                   "  return 0;\n"
                   "}\n").encode("utf-8")

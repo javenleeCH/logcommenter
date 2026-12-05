@@ -9,6 +9,15 @@
 
 namespace logc {
 
+// MCP 服务会话：常驻 compile_commands 索引 + 探查过 TU 的 AST 缓存（LRU）。
+// CLI 模式不创建会话（runClangEngine 传 nullptr），行为与进程生命周期不变。
+// 会话只持有索引与已解析 AST，不做后台任务；AST 缓存键 = 文件绝对路径 +
+// 清洗后编译参数哈希 + 主文件 mtime/size，任一变化即重建（clang 无增量
+// Sema，文件改后必须重 parse——与 clangd 同模型）。
+struct EngineSession;
+EngineSession *createEngineSession();
+void destroyEngineSession(EngineSession *s);
+
 // 构建 --file 的 PCH 缓存（<compileJson>.logc-pch/）：由 runClangEngine 在缓存
 // 缺失时 detach 自调用（--logc-internal-pch 隐藏旗标），也可显式调用预热。
 // 成功返回 true；err 承载失败原因。
@@ -21,9 +30,11 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
 // 成功返回 true 并把改动写入 edits。
 // 查不到编译条目时按规划 §6.1 降级为模板日志（不中断操作）：edits 仍可能有
 // 内容，warn 承载给用户的提示（非空时调用方应转发到 stderr/插件提示）。
+// session 非空时走服务模式：索引常驻 + AST 缓存命中只重跑 matcher。
 bool runClangEngine(const CliArgs &args, const std::string &compileJson,
                     const std::string &exePath,
                     std::vector<TextEdit> *edits, std::string *err,
-                    std::string *warn = nullptr);
+                    std::string *warn = nullptr,
+                    EngineSession *session = nullptr);
 
 }  // namespace logc
