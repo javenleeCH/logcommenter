@@ -56,12 +56,23 @@ download_and_extract() {
   [ -f "$ZIP" ] || ZIP="$(find "$TMP" -name '*.zip' -print -quit)"
   [ -n "$ZIP" ] && [ -f "$ZIP" ] || { echo "[fetch_llvm] download failed: $asset" >&2; exit 1; }
   echo "[fetch_llvm] downloaded $(du -h "$ZIP" | cut -f1)"
-  # Windows: 必须用 PowerShell Expand-Archive（toolchain 用 Compress-Archive 打包，zip 条目
-  # 用反斜杠作路径分隔符，Git-bash 的 unzip 不认）。其余平台用 unzip。
+  # Windows: 必须用 PowerShell 解压（toolchain 用 Compress-Archive 打包，zip 条目
+  # 用反斜杠作路径分隔符，Git-bash 的 unzip/bsdtar 不认）。
+  # 优先 pwsh + ZipFile API：Windows PowerShell 5.1 的 Expand-Archive 模块在
+  # runner 上会调 .NET Framework 不存在的 3 参 ExtractToDirectory 重载，
+  # 报错但退出码 0（非终止错误），解压空目录却"成功"——configure 才炸。
   if [ "$PLAT" = "windows" ]; then
-    local WINZIP WINDEST
+    local WINZIP WINDEST PS
     WINZIP=$(cygpath -w "$ZIP"); WINDEST=$(cygpath -w "$dest")
-    powershell -NoProfile -Command "Expand-Archive -LiteralPath '$WINZIP' -DestinationPath '$WINDEST' -Force"
+    if command -v pwsh >/dev/null 2>&1; then
+      pwsh -NoProfile -Command "\$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('$WINZIP','$WINDEST',\$true)"
+    else
+      powershell -NoProfile -Command "\$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '$WINZIP' -DestinationPath '$WINDEST' -Force"
+    fi
+    # 解压必须真正产出文件：空目录视为失败（防"报错但退出码 0"再次漏网）
+    if [ -z "$(ls -A "$dest" 2>/dev/null)" ]; then
+      echo "[fetch_llvm] extraction produced no files: $dest" >&2; exit 1
+    fi
   elif command -v unzip >/dev/null 2>&1; then
     unzip -q "$ZIP" -d "$dest"
   else
