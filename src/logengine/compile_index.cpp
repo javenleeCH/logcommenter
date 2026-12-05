@@ -268,6 +268,14 @@ std::string unescapeJson(const std::string &s) {
 
 }  // namespace
 
+void CompileIndex::rebuildNorm() {
+  norm_.clear();
+  for (auto &kv : idx_) {
+    // first-wins：与旧线性扫描的命中顺序一致（重复归一键极少见）
+    norm_.emplace(normalizeCompare(kv.first), kv.first);
+  }
+}
+
 bool CompileIndex::build(const std::string &jsonPath, std::string *err) {
   // 分块流式扫描：不把整份文件读进内存（首次建索引内存峰值与文件大小解耦）
   std::vector<FileEntry> entries;
@@ -284,6 +292,7 @@ bool CompileIndex::build(const std::string &jsonPath, std::string *err) {
   for (auto &e : entries) {
     idx_[e.path] = {e.start, e.end - e.start + 1, e.dirOff, e.dirLen};
   }
+  rebuildNorm();
   jsonPath_ = jsonPath;
   return true;
 }
@@ -299,14 +308,17 @@ bool CompileIndex::locate(const std::string &file, size_t *offset,
 
 bool CompileIndex::readEntry(const std::string &file,
                              std::string *entryJson) const {
-  const std::string nfile = normalizeCompare(file);
-
-  // 第一遍：斜杠 +（Windows）大小写归一后遍历比较。覆盖：精确相等、斜杠方向差异、
-  // 盘符/路径段大小写差异（VSCode fsPath 小写盘符 vs compile_commands 大写盘符）。
-  for (auto &kv : idx_) {
-    if (normalizeCompare(kv.first) == nfile) {
-      return readAt(kv.second.offset, kv.second.length, entryJson);
-    }
+  // 精确命中：O(log n)
+  auto it = idx_.find(file);
+  if (it != idx_.end())
+    return readAt(it->second.offset, it->second.length, entryJson);
+  // 归一命中（斜杠方向 + Windows 盘符/路径段大小写）：预建 norm_ 表，
+  // O(log n)。覆盖 VSCode fsPath 小写盘符 vs compile_commands 大写盘符。
+  auto nit = norm_.find(normalizeCompare(file));
+  if (nit != norm_.end()) {
+    auto kit = idx_.find(nit->second);
+    if (kit != idx_.end())
+      return readAt(kit->second.offset, kit->second.length, entryJson);
   }
 
   // 第二遍兜底：compile_commands 里是绝对路径而用户传相对路径时，先把用户路径绝对化，
@@ -440,6 +452,7 @@ bool CompileIndex::loadCache(const std::string &cachePath,
     if (dl > 0) e.dirLen = static_cast<size_t>(dl);
     idx_[file] = e;
   }
+  rebuildNorm();
   jsonPath_ = jsonPath;
   return true;
 }

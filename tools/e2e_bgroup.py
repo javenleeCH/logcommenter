@@ -13,6 +13,10 @@
      行号撞号曾输出错位 edit——须只产出主文件目标变量 1 条 edit
   H. PCH 缓存（noise_sample.cpp）：同步构建（--logc-internal-pch）后，命中
      缓存的运行必须与裸解析产出完全一致的 JSON（等价性回归）
+  J. 容器观测（container_sample.cpp）：vector/map/嵌套生成内容打印 IIFE +
+     <sstream> include edit；apply 后副本可编译；重复注入幂等
+  K. --marker 自定义标记：MYTAG 命中、默认 pengtest 不命中
+  L. --comment 目录批量：AST + 文本降级混合、跨文件数组、--write、幂等
 
 """
 import glob
@@ -233,6 +237,114 @@ def main():
     if "[obs] g" not in dt or "(ptr)" not in dt:
         fail("degraded template log missing: %s" % dt)
     clean(cc_missing)
+
+    # J) 容器观测（AST 格式表）：vector/map/嵌套容器生成内容打印 IIFE，
+    #    首次注入附带 <sstream> include edit；逐个注入到副本后必须能编译；
+    #    全部注入过的副本再注入必须幂等（无新 edit，含 include）。
+    csrc = os.path.join(e2e_dir, "container_sample.cpp")
+    cc_cont = os.path.join(e2e_dir, "cc_container.json")
+    with open(cc_cont, "w", encoding="utf-8") as f:
+        json.dump([{"file": csrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, csrc)}], f)
+    for var, needle in (("nums", "_e0"), ("ages", ".first"), ("grid", "_e1")):
+        d = run(exe, ["--inject", "--file", csrc, "--var", var,
+                      "--compile-commands", cc_cont])
+        t = json.dumps(d)
+        if "(ptr)" in t or needle not in t:
+            fail("container %s should print contents: %s" % (var, t))
+        if "#include <sstream>" not in t:
+            fail("container %s missing sstream include edit: %s" % (var, t))
+    applied_c = os.path.join(e2e_dir, "e2e_applied_container_sample.cpp")
+    shutil.copyfile(csrc, applied_c)
+    cc_cont_applied = os.path.join(e2e_dir, "cc_container_applied.json")
+    with open(cc_cont_applied, "w", encoding="utf-8") as f:
+        json.dump([{"file": applied_c, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, applied_c)}], f)
+    for var in ("nums", "ages", "grid"):
+        d = run(exe, ["--inject", "--file", applied_c, "--var", var,
+                      "--compile-commands", cc_cont_applied])
+        edits = d["edits"] if isinstance(d, dict) else \
+            [e for g in d for e in g["edits"]]
+        if not edits:
+            fail("container %s inject on copy produced nothing" % var)
+        # 先读改再写回：open(w) 会先截断文件，不能在 apply_edits 读取前打开
+        content = apply_edits(applied_c, edits)
+        with open(applied_c, "w", encoding="utf-8") as f:
+            f.write(content)
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
+                        applied_c], capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("container applied copy does not compile:\n%s\n%s" %
+             (r.stdout, r.stderr))
+    for var in ("nums", "ages", "grid"):
+        d = run(exe, ["--inject", "--file", applied_c, "--var", var,
+                      "--compile-commands", cc_cont_applied])
+        n = len(d["edits"]) if isinstance(d, dict) else \
+            sum(len(g["edits"]) for g in d)
+        if n != 0:
+            fail("container idempotency broken for %s: %s" %
+                 (var, json.dumps(d)))
+    os.remove(applied_c)
+    clean(cc_cont, cc_cont_applied)
+
+    # K) --marker 自定义标记：MYTAG 日志被注释；默认 pengtest 匹配为空。
+    msrc = os.path.join(e2e_dir, "marker_sample.cpp")
+    with open(msrc, "w", encoding="utf-8") as f:
+        f.write("#include <iostream>\n"
+                "int main() {\n"
+                "  std::cout << \"log: MYTAG running\" << std::endl;\n"
+                "  return 0;\n"
+                "}\n")
+    cc_m = os.path.join(e2e_dir, "cc_marker.json")
+    with open(cc_m, "w", encoding="utf-8") as f:
+        json.dump([{"file": msrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % msrc}], f)
+    d = run(exe, ["--comment", "--file", msrc, "--marker", "MYTAG",
+                  "--compile-commands", cc_m])
+    if '"// "' not in json.dumps(d):
+        fail("custom marker comment produced no edits: %s" % json.dumps(d))
+    d = run(exe, ["--comment", "--file", msrc, "--compile-commands", cc_m])
+    if d["edits"]:
+        fail("default marker must not match MYTAG: %s" % json.dumps(d))
+    os.remove(msrc)
+    clean(cc_m)
+
+    # L) --comment 目录批量：递归处理源/头文件；有条目走 AST、无条目走文本
+    #    降级；输出跨文件数组；--write 落盘后重跑幂等（输出 []）。
+    batch_dir = os.path.join(e2e_dir, "batch_tmp")
+    os.makedirs(batch_dir, exist_ok=True)
+    b1 = os.path.join(batch_dir, "a.cpp")
+    b2 = os.path.join(batch_dir, "b.hpp")
+    with open(b1, "w", encoding="utf-8") as f:
+        f.write("#include <iostream>\n"
+                "int f() { std::cout << \"x pengtest\" << std::endl; return 0; }\n")
+    with open(b2, "w", encoding="utf-8") as f:
+        f.write("// header\n"
+                "inline void g() { std::cout << \"h pengtest\" << std::endl; }\n")
+    cc_b = os.path.join(e2e_dir, "cc_batch.json")
+    with open(cc_b, "w", encoding="utf-8") as f:
+        json.dump([{"file": b1, "directory": batch_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % b1}], f)
+    d = run(exe, ["--comment", "--file", batch_dir,
+                  "--compile-commands", cc_b])
+    if not isinstance(d, list) or len(d) != 2:
+        fail("batch comment should emit 2 file groups: %s" % json.dumps(d))
+    names = {g["file"].replace("\\", "/").rsplit("/", 1)[-1] for g in d}
+    if names != {"a.cpp", "b.hpp"}:
+        fail("batch comment missing files: %s" % names)
+    run(exe, ["--comment", "--file", batch_dir, "--write",
+              "--compile-commands", cc_b])
+    for p in (b1, b2):
+        if "// " not in open(p, encoding="utf-8").read():
+            fail("batch --write did not comment %s" % p)
+    d = run(exe, ["--comment", "--file", batch_dir,
+                  "--compile-commands", cc_b])
+    if d != []:
+        fail("batch comment not idempotent: %s" % json.dumps(d))
+    shutil.rmtree(batch_dir, ignore_errors=True)
+    clean(cc_b)
 
     clean(hdr_e2e, applied, cc_path, applied_cc)
     print("E2E B-group (lookup/friend/multi-file/idempotent/fallback) OK")

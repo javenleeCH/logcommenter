@@ -1,6 +1,6 @@
 # LogCommenter for VSCode
 
-C++ 源码日志工具薄壳：右键一键 **注释日志**（`pengtest` 标记）/ **注入类型感知观测日志**。
+C++ 源码日志工具薄壳：右键一键 **注释日志**（默认 `pengtest` 标记，可配置）/ **注入类型感知观测日志**。
 语义决策全部在短生命周期 CLI（LogEngine，基于 Clang/LibTooling）内完成，本插件只做
 选区 → 调进程 → applyEdit 落地，不常驻、不解析源码、不与 clangd 抢内存。
 
@@ -31,9 +31,9 @@ npm test             # build + node --test dist/test/protocol.test.js
 
 | 右键命令 | 行为 |
 |---|---|
-| **注入观测日志** | 选中变量（或光标置于变量上）→ 在声明后插入 `std::cout << "[obs] name=" << name << std::endl;`。对象不可直接 `<<` 时自动降级为打印地址。 |
+| **注入观测日志** | 选中变量（或光标置于变量上）→ 在声明后插入 `std::cout << "[obs] name=" << name << std::endl;`。STL 容器（vector/map 等）自动生成内容打印；其余不可 `<<` 的对象降级为打印地址。 |
 | **注入观测日志（Friend 注入）** | 同上，但对象不可流式且类型为非模板完整类时，向类定义处注入 `friend operator<<`（可能修改头文件，执行前二次确认）。 |
-| **注释日志** | 注释当前文件中带 `pengtest` 标记的日志行（可逆）。 |
+| **注释日志** | 注释当前文件中带标记（默认 `pengtest`，`logcommenter.marker` 可改）的日志行（可逆）。 |
 
 重复调用幂等：已注入的观测行（`[obs] var=` marker）与已注释语句自动跳过。
 
@@ -43,6 +43,7 @@ npm test             # build + node --test dist/test/protocol.test.js
 |---|---|---|
 | `logcommenter.cliPath` | 空（PATH 查找） | CLI 可执行文件路径：绝对路径直接使用；相对路径按 workspace 根解析；Windows 裸名回退 `logcommenter.exe`。**注意保持 release 解压目录布局：`lib/clang/` 必须与 exe 同级。** |
 | `logcommenter.compileCommands` | 空（自动探测） | `compile_commands.json` 绝对路径；留空时从当前文件目录向上逐级探测（结果缓存） |
+| `logcommenter.marker` | `pengtest` | 「注释日志」识别的日志标记字符串（对应 CLI `--marker`）：字符串字面量含该标记的日志才会被注释 |
 
 `settings.json` 示例（Windows，路径写正斜杠或双反斜杠）：
 

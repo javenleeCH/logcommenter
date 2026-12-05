@@ -18,6 +18,9 @@
   始终是 release 版 + Release 构建，不受影响。
 - 纯逻辑单测（改 `src/logengine/` 后必跑，无 Clang 依赖）：
   `cmake --build build/unix-default --target logcommenter_tests && ./build/unix-default/logcommenter_tests`
+- 性能门禁（core-only，CI core job Linux 跑）：`tools/bench_big_cc.py <logcommenter_bench> [mb]`
+  生成数百 MB 合成 MSVC 风格 compile_commands，断言冷扫/缓存往返/单条定位耗时与峰值 RSS。
+  `tools/gen_big_cc.py` 的文件命名约定与 `tools/bench_index.cpp` 强耦合，改一处必须同步另一处。
 - E2E 冒烟（与 CI `ast` job 的四场景一一对应，见 `.github/workflows/ci.yml`）：
   对 `src/sample.cpp` 跑 `--comment` / `--inject --var total` / `--inject --position 10:8` /
   `--inject --var cfg`，compile-commands 用 `build/unix-default/compile_commands.json`。
@@ -37,7 +40,18 @@
   applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、CRLF/BOM
   保持、多行文本按目标行尾风格真实换行），实现见 src/logengine/file_apply.{h,cpp}。
 - compile_commands 用偏移索引（`.logc-idx`）seek+read 单条取参，绝不整载 1GB；
-  索引按 mtime 失效。
+  索引按 mtime+size 双检失效。readEntry 的归一化匹配走预建 norm_ 表（O(log n)）：
+  逐条 normalizeCompare 线性扫描在数十万条目下每次查询上百毫秒，"秒级定位"不成立。
+- 日志标记可自定义：CLI `--marker`（默认 pengtest），插件 `logcommenter.marker`；
+  comment 的 AST 匹配与文本降级共用同一标记。
+- `--comment --file <目录>` 递归批量：有条目走 AST、无条目走文本降级；输出跨文件
+  数组协议（每个 edit 必须带 file 分组）；跳过隐藏目录与 node_modules；单文件失败
+  只警告，全部失败才退出 1。
+- 类型感知观测走 AST 分类（`src/clang/type_format.*`，QualType 语义）：容器生成
+  range-for IIFE 内容打印（嵌套两层上限），用到 std::ostringstream 时引擎在主文件
+  补 `#include <sstream>` edit（已有则跳过，file 留空保持单文件协议）。
+  `logengine/format_table` 的字符串启发式只保留给无 AST 路径与 operator<< 拼写近似，
+  不得再用于引擎侧类型判定（char16_t*、函数指针等会误判）。
 - 幂等（产品要求）：`--comment` 天然跳过已注释语句；`--inject` 不得重复注入——
   单次调用内已按 canonical decl 去重；**跨调用**由 `alreadyObserved()`
   （`src/clang/engine_clang.cpp`，插入点后至多两行内匹配该变量的 `[obs]` 标记）

@@ -72,6 +72,23 @@ TEST_CASE(args_write_off_by_default) {
   EXPECT_FALSE(a.write);
 }
 
+TEST_CASE(args_marker_default_and_custom) {
+  // 默认标记 pengtest；--marker 自定义（comment 匹配与文本降级共用）
+  auto d = parseVec({"prog", "--comment", "--file", "a.cpp",
+                     "--compile-commands", "cc.json"});
+  EXPECT_TRUE(d.error.empty());
+  EXPECT_EQ_STR(d.marker, "pengtest");
+  auto c = parseVec({"prog", "--comment", "--file", "a.cpp",
+                     "--marker", "MYTAG", "--compile-commands", "cc.json"});
+  EXPECT_TRUE(c.error.empty());
+  EXPECT_EQ_STR(c.marker, "MYTAG");
+  // 缺值 / 空串必须报错而不是静默回退默认
+  auto m = parseVec({"prog", "--comment", "--marker"});
+  EXPECT_FALSE(m.error.empty());
+  auto e = parseVec({"prog", "--comment", "--marker", ""});
+  EXPECT_FALSE(e.error.empty());
+}
+
 TEST_CASE(args_unknown_option) {
   std::vector<const char *> v = {"prog", "--bogus"};
   auto a = parseVec(v);

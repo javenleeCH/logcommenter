@@ -72,6 +72,11 @@ CliArgs parseArgs(int argc, const char **argv) {
         a.error = "--compile-commands requires a path";
         return a;
       }
+    } else if (arg == "--marker") {
+      if (!next("--marker", &a.marker) || a.marker.empty()) {
+        a.error = "--marker requires a non-empty string";
+        return a;
+      }
     } else if (arg == "--friend") {
       a.friend_ = true;
     } else if (arg == "--write") {

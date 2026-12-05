@@ -43,6 +43,13 @@ add_executable(logcommenter_tests
 target_link_libraries(logcommenter_tests PRIVATE logcommenter_core)
 add_test(NAME core_tests COMMAND logcommenter_tests)
 
+# ---- 2b. 大 compile_commands 基准（core only；CI 性能门禁，见 tools/bench_big_cc.py） ----
+add_executable(logcommenter_bench tools/bench_index.cpp)
+target_link_libraries(logcommenter_bench PRIVATE logcommenter_core)
+if(WIN32)
+  target_link_libraries(logcommenter_bench PRIVATE psapi)  # PeakWorkingSetSize
+endif()
+
 # ---- 3. AST engine + CLI (prebuilt LLVM/Clang via find_package) ----
 if(LOGCOMMENTER_BUILD_AST)
   # ClangConfig 会自动拉入 LLVM；显式写出以便报错信息清晰。
@@ -52,7 +59,9 @@ if(LOGCOMMENTER_BUILD_AST)
   # 可选：预编译工具链根目录，用于 resource-dir 兑底（CI 下资源头复制到 exe 旁，一般无需）。
   set(LOGC_LLVM_BIN_DIR "." CACHE PATH "Optional LLVM dir for resource-dir fallback")
 
-  add_library(logcommenter_engine src/clang/engine_clang.cpp)
+  add_library(logcommenter_engine
+    src/clang/engine_clang.cpp
+    src/clang/type_format.cpp)
   target_include_directories(logcommenter_engine PRIVATE
     ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS} src)
   target_compile_definitions(logcommenter_engine PRIVATE

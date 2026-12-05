@@ -9,7 +9,7 @@
 
 开发时经常临时加日志，上线前要批量清掉；排查时又想在某个变量/某一行就地加观测日志、看完再撤。logcommenter 把这两件事做成可逆的、语义感知的源码改写：
 
-1. **`--comment`**：把源码中带 `pengtest` 标记的日志语句（函数调用 + `cout/cerr/clog` 流）自动注释掉——是注释不是删除，可逆。
+1. **`--comment`**：把源码中带标记（默认 `pengtest`，`--marker` 自定义）的日志语句（函数调用 + `cout/cerr/clog` 流）自动注释掉——是注释不是删除，可逆。`--file` 传目录时递归批量处理。
 2. **`--inject`**：对选中变量注入一行观测日志，自动生成类型感知的打印表达式。
 
 关键设计：**CLI 默认只做纯分析、输出 JSON TextEdit，不回写文件**。要不要落地由调用方（VSCode 插件薄壳 / 脚本）用 `applyEdit` 决定——分析工具与编辑器解耦。显式传 `--write` 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与 applyEdit 一致。
@@ -22,11 +22,14 @@
       --compile-commands <compile_commands.json> [--friend]
   logcommenter --inject --file <path> --position <line:col>
       --compile-commands <compile_commands.json> [--friend]
-  logcommenter --comment --file <path> --compile-commands <compile_commands.json>
+  logcommenter --comment --file <path|dir> --compile-commands <compile_commands.json>
+      [--marker <str>]
 
 选项:
   --inject / --comment        动作：注入观测日志 / 注释标记日志
-  --file PATH                 待处理源文件
+  --file PATH                 待处理源文件；--comment 时可为目录（递归批量，
+                              无 compile_commands 条目的文件走文本降级）
+  --marker STR                注释：日志标记字符串（默认 pengtest）
   --var NAME                  注入：要观测的变量名
   --position LINE:COL         注入：光标位置（1-based，可选，命中声明处或引用处）
   --friend                    注入：对象不可 << 且类型为用户可改的非模板类时，
@@ -52,8 +55,9 @@ TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符
 
 ### 观测能力
 
-- **基本类型**（`int/float/double/bool/char*/std::string/指针` 等）：直接 `<<` 打印值。
-- **对象 / 复杂类型**（不可直接 `<<`）：自动兜底打印地址 `(const void*)&var`，保证有观测输出。
+- **基本类型**（`int/float/double/bool/char*/std::string/指针` 等）：直接 `<<` 打印值。类型判定走 AST（`QualType`），不是字符串猜测：函数指针打印目标地址而非 bool、`char16_t` 按码元打印、scoped enum 按底层类型 cast。
+- **STL 容器**（`vector/deque/list/set/map/unordered_*` 等）：生成内容打印表达式（range-for 拼接 `[a, b, c]`，map 打印 `key: value`），嵌套容器展开两层；首次注入自动补 `#include <sstream>`。
+- **对象 / 复杂类型**（不可直接 `<<`）：自动兜底打印地址 `(const void*)&var` + 类型名，保证有观测输出。
 - **`--position` 命中声明处或引用处**：光标落在变量 token 上即可，不必输入名字——VSCode 右键"加观测日志"的核心场景。
 - **插入位置与幂等**：观测语句插在声明语句（含 `;`）之后；`for/if/switch` 头部声明的观测插到循环/分支体开头；同一变量重复注入自动跳过，不叠加。
 - **范围**：支持函数局部变量（声明后插入）与函数形参（函数体开头插入）；全局变量/类静态成员仅在 `--position` 命中引用处时支持（插到引用所在函数体开头），纯 `--var` 无法定位全局观测点；对象不可 `<<` 且为用户可改的非模板类时，`--friend` 在类内注入 friend 声明、非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`，不可流式位域跳过）。
@@ -68,7 +72,8 @@ src/
 │   ├── compile_index.*     # 偏移索引 + 持久化缓存（.logc-idx）
 │   └── args.*              # CLI 参数解析（--var / --position）
 ├── clang/
-│   └── engine_clang.*      # LibTooling AST 适配层：注释/注入 matcher
+│   ├── engine_clang.*      # LibTooling AST 适配层：注释/注入 matcher
+│   └── type_format.*       # AST 类型分类 → 观测表达式（容器内容打印）
 ├── main.cpp                # CLI 入口
 └── sample.cpp              # E2E 样例（含 pengtest 日志 + 对象/基本类型变量）
 ```
@@ -77,9 +82,11 @@ src/
 
 大型 monorepo 的 `compile_commands.json` 可达 1GB。logcommenter **不整载**它：
 
-- 构建时**单次流式扫描**，生成 `file → (offset, length)` 索引，持久化为 `.logc-idx`（毫秒级）；
-- 查询时按索引 `seek + read` **单条**编译参数（O(1)），再交给 Clang 解析该文件；
-- `.logc-idx` 带 mtime 失效：`compile_commands.json` 未变则跳过重扫。
+- 构建时**单次流式扫描**（分块读取，内存与文件大小解耦），生成 `file → (offset, length)` 索引，持久化为 `.logc-idx`；
+- 查询时按索引 `seek + read` **单条**编译参数，归一化路径匹配走预建查找表（O(log n)，不逐条线性归一）；
+- `.logc-idx` 带 mtime+size 双检失效：`compile_commands.json` 未变则跳过重扫。
+
+**性能门禁**（CI core job，`tools/bench_big_cc.py`）：合成 300MB / 50 万条 MSVC 风格条目，断言冷扫、缓存往返、单条定位耗时与峰值 RSS 上限。实测（Windows 本机）：冷扫 1.4s、缓存加载 0.9s、单条定位 0.08ms、峰值 RSS 410MB。
 
 ### 重模板头 PCH 加速
 
@@ -145,10 +152,10 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：74 cases / 192 checks，覆盖格式表、TextEdit、偏移索引、CLI 参数、edit 落盘（file_apply）与 PCH 指令层 preamble。
+- **单测**（`logcommenter_tests`）：76 cases / 204 checks，覆盖格式表、TextEdit、偏移索引、CLI 参数（含 --marker）、edit 落盘（file_apply）与 PCH 指令层 preamble。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
-  - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；
-  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）。
+  - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
+  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / PCH 等价性 / 降级）。
 - **工具链构建**（`.github/workflows/toolchain.yml`，手动触发，`build_type` 可选 release/debug）：把静态 LLVM/Clang 构建安装并打包，上传到 `toolchain-llvm-<ver>` release asset。
 
 ## Release
@@ -161,4 +168,4 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 - **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志" → `child_process` 调 CLI → `applyEdit`（CLI 的 JSON TextEdit 输出即为对接协议）。
 - **私有成员观测**：`--friend` 已实现：类内注入 `friend operator<<` 声明，非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`）。局限：定义只写在当前主文件，其他 TU 只见到类内声明；跨 TU 使用该 `operator<<` 需把当前 TU 一起链接，否则缺定义。
-- **容器/成员级语义观测**：在已有 `operator<<` 实查与格式表基础上，补齐容器与成员字段的内容打印（当前无 `operator<<` 的对象回退地址）。
+- **容器/成员级语义观测**：已实现 STL 容器内容打印（AST 类型分类，`src/clang/type_format.*`）；friend 注入的成员打印同样走 AST 分类。剩余方向：自定义类型的成员级展开（当前无 `operator<<` 的对象回退地址）、容器元素的 `operator<<` 实查（当前元素只做 AST 分类）。

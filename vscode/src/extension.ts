@@ -253,9 +253,12 @@ async function comment(): Promise<void> {
   if (!editor) return void vscode.window.showErrorMessage('LogCommenter: 请先打开文件');
   try {
     const cc = await resolveCompileCommands(context(), path.dirname(editor.document.uri.fsPath));
+    const marker = (vscode.workspace.getConfiguration('logcommenter')
+      .get<string>('marker', 'pengtest') || 'pengtest').trim() || 'pengtest';
     const args = [
       '--comment',
       '--file', editor.document.uri.fsPath,
+      '--marker', marker,
       '--compile-commands', cc
     ];
     const { stdout, stderr } = await runCli(args);
@@ -269,7 +272,7 @@ async function comment(): Promise<void> {
     if (!applied) return void vscode.window.showErrorMessage('LogCommenter: applyEdit 失败');
     channel?.appendLine('-> 已注释 ' + count + ' 处日志');
     if (count === 0) {
-      void vscode.window.showInformationMessage('LogCommenter: 未找到带 pengtest 标记的日志');
+      void vscode.window.showInformationMessage('LogCommenter: 未找到带 ' + marker + ' 标记的日志');
     } else {
       void vscode.window.setStatusBarMessage('LogCommenter: 已注释 ' + count + ' 处日志', 3000);
     }

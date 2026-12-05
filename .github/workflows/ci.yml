@@ -43,6 +43,14 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir ${{ matrix.build_dir }} --output-on-failure
 
+      # 性能门禁（仅 Linux）：合成 300MB compile_commands，断言流式扫描
+      # 峰值 RSS / 冷扫与缓存往返耗时 / 单条定位毫秒级（tools/bench_big_cc.py）
+      - name: Perf gate (big compile_commands)
+        if: runner.os == 'Linux'
+        run: |
+          cmake --build ${{ matrix.build_dir }} --target logcommenter_bench
+          python3 tools/bench_big_cc.py ${{ matrix.build_dir }}/logcommenter_bench 300
+
   # VSCode 插件薄壳（TypeScript）：tsc 编译 + 协议层单测（node 内置 runner，秒级）
   plugin:
     name: plugin (vscode)

@@ -1,5 +1,7 @@
 // logcommenter CLI：参数解析 → 索引取编译参数 → Clang 引擎 → 输出 TextEdit JSON。
 #include <cstdio>
+#include <algorithm>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -17,11 +19,13 @@ static void usage(const char *prog) {
       "用法:\n"
       "  %s --inject --file <path> --var <name> [--position line:col]\n"
       "      --compile-commands <compile_commands.json> [--friend]\n"
-      "  %s --comment --file <path> --compile-commands <compile_commands.json>\n"
+      "  %s --comment --file <path|dir> --compile-commands <compile_commands.json>\n"
+      "      [--marker <str>]\n"
       "\n"
       "选项:\n"
       "  --inject / --comment     动作：注入观测日志 / 注释标记日志\n"
-      "  --file PATH              待处理源文件\n"
+      "  --file PATH              待处理源文件；--comment 时可为目录（递归批量）\n"
+      "  --marker STR             注释：日志标记字符串（默认 pengtest）\n"
       "  --var NAME               注入：要观测的变量名\n"
       "  --position LINE:COL      注入：光标位置（1-based，可选）\n"
       "  --friend                 注入：对象不可 << 且类型为用户可改类时，注入\n"
@@ -33,6 +37,73 @@ static void usage(const char *prog) {
       "  --compile-commands PATH  compile_commands.json 路径\n"
       "  --help                   帮助\n",
       prog, prog);
+}
+
+// ---- --comment 目录批量 ----
+// --file 为目录时递归枚举 C/C++ 源/头文件逐个处理：有 compile_commands
+// 条目的走 AST（多行流式链完整注释），无条目的走文本降级（templateFallback，
+// 头文件通常如此）。输出跨文件数组协议；单文件失败只警告不中断，全部失败
+// 才退出 1。跳过隐藏目录与 node_modules。
+static bool isCommentableFile(const std::filesystem::path &p) {
+  static const char *kExts[] = {".c",   ".cc",  ".cpp", ".cxx", ".C",
+                                ".h",   ".hh",  ".hpp", ".hxx", ".inl"};
+  const std::string e = p.extension().string();
+  for (const char *x : kExts)
+    if (e == x) return true;
+  return false;
+}
+
+static int runCommentBatch(const CliArgs &a, const char *exePath) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> files;
+  std::error_code ec;
+  fs::recursive_directory_iterator it(a.file, ec), end;
+  for (; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    if (it->is_directory(ec)) {
+      if (!name.empty() && (name[0] == '.' || name == "node_modules"))
+        it.disable_recursion_pending();
+      continue;
+    }
+    if (isCommentableFile(it->path())) files.push_back(it->path());
+  }
+  std::sort(files.begin(), files.end());
+  std::vector<TextEdit> all;
+  int failed = 0;
+  for (const fs::path &f : files) {
+    CliArgs per = a;
+    per.file = f.string();
+    std::vector<TextEdit> edits;
+    std::string err, warn;
+    if (!runClangEngine(per, a.compileJson, exePath, &edits, &err, &warn)) {
+      std::fprintf(stderr, "warning: skip %s: %s\n", per.file.c_str(),
+                   err.c_str());
+      ++failed;
+      continue;
+    }
+    if (!warn.empty()) std::fprintf(stderr, "warning: %s\n", warn.c_str());
+    for (TextEdit &e : edits) {
+      if (e.file.empty()) e.file = per.file;  // 批量输出必须带文件分组
+      all.push_back(e);
+    }
+  }
+  if (!files.empty() && failed == static_cast<int>(files.size())) {
+    std::fprintf(stderr, "error: all %d files failed\n", failed);
+    return 1;
+  }
+  if (a.write) {
+    WriteResult wr = applyEditsToFiles(a.file, all);
+    if (!wr.ok) {
+      std::fprintf(stderr, "error: --write: %s\n", wr.error.c_str());
+      return 1;
+    }
+  }
+  if (all.empty()) {
+    std::fputs("[]\n", stdout);
+    return 0;
+  }
+  std::fputs(editsToJson(a.file, all).c_str(), stdout);
+  return 0;
 }
 
 int main(int argc, const char **argv) {
@@ -69,6 +140,16 @@ int main(int argc, const char **argv) {
     std::fprintf(stderr, "error: need --compile-commands <path>\n");
     usage(argv[0]);
     return 2;
+  }
+  // --comment + 目录 → 批量；--inject 不支持目录（观测点必须单文件定位）
+  {
+    std::error_code fec;
+    if (std::filesystem::is_directory(a.file, fec)) {
+      if (a.action == Action::kComment) return runCommentBatch(a, argv[0]);
+      std::fprintf(stderr, "error: --inject requires a file, got directory: %s\n",
+                   a.file.c_str());
+      return 2;
+    }
   }
 
   std::vector<TextEdit> edits;

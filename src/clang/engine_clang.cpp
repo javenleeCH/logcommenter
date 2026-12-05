@@ -26,6 +26,7 @@
 #include "../logengine/format_table.h"
 #include "../logengine/args.h"
 #include "../logengine/preamble.h"
+#include "type_format.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -112,6 +113,9 @@ struct Collector {
   std::vector<std::pair<SourceLocation, std::string>> friendInserts;
   // friend 函数定义（非 inline，放主文件 .cpp 末尾；与类内 friend 声明配对）
   std::vector<std::string> friendDefs;
+  // 观测表达式用到 std::ostringstream（容器内容打印）：主文件缺 <sstream>
+  // 时在 EndSourceFileAction 补一条 include edit。
+  bool needsSstream = false;
 };
 
 class Observer : public MatchFinder::MatchCallback {
@@ -142,7 +146,7 @@ class Observer : public MatchFinder::MatchCallback {
   std::vector<const FunctionDecl *> shiftOps_;  // TU 内可见的 operator<< 声明
 
   bool isTarget(const StringLiteral *Str) const {
-    return Str->getString().find("pengtest") != StringRef::npos;
+    return Str->getString().find(args_.marker) != StringRef::npos;
   }
 
   // 判定类型是否是可流式输出目标（operator<< 实查）：遍历 TU 内可见的
@@ -222,13 +226,15 @@ class Observer : public MatchFinder::MatchCallback {
       if (fname.empty()) continue;  // 匿名结构/联合成员：无稳定名字，跳过
       const QualType ft = FD->getType();
       const std::string expr = "_v." + fname;
-      ObsFormat fmt = formatForType(ft.getAsString(), expr);
+      AstFormat fmt = formatForQualType(Ctx, ft, expr);
       if (!fmt.streamable && isStreamableViaOperator(Ctx, ft)) {
         fmt.streamable = true;
         fmt.expr = expr;
+        fmt.needsSstream = false;
       }
       // 不可流式的位域成员取不了地址（&_v.bitfield 非法），跳过该成员
       if (!fmt.streamable && FD->isBitField()) continue;
+      if (fmt.needsSstream) col_->needsSstream = true;
       if (any) rhs += " << \", \"";
       any = true;
       if (fmt.streamable) {
@@ -331,7 +337,9 @@ class Observer : public MatchFinder::MatchCallback {
 
     std::string type = VD->getType().getAsString();
     std::string var = VD->getNameAsString();
-    ObsFormat fmt = formatForType(type, var);
+    // AST 类型分类（type_format）：按 QualType 语义判定，容器生成内容打印
+    // IIFE；字符串启发式（format_table）只保留给无 AST 的降级路径。
+    AstFormat fmt = formatForQualType(*res.Context, VD->getType(), var);
     // operator<< 实查：白名单未覆盖的自定义类型，只要 TU 内可见存在可用重载
     // （std::ostream& << T / 模板 <<），同样可直接流式打印，避免误走地址兜底。
     if (!fmt.streamable &&
@@ -404,6 +412,7 @@ class Observer : public MatchFinder::MatchCallback {
     // 缩进跟随上下文：新日志行与插入点所在行（声明行 / 函数体 { 行）同缩进。
     std::string indent = lineIndentAt(res.Context->getSourceManager(), at);
     col_->inserts.push_back({at, "\n" + indent + line});
+    if (fmt.needsSstream) col_->needsSstream = true;
   }
 
   // 插入点：优先声明语句结尾（DeclStmt，含 ';'）之后；for/if/switch/while
@@ -614,6 +623,8 @@ class EngineAction : public ASTFrontendAction {
         edits_->push_back(e);
       }
     }
+    // 容器观测表达式用 std::ostringstream：主文件缺 <sstream> 时补 include。
+    if (col_.needsSstream) addSstreamInclude(SM);
     // 整行模式（产品方案 §3.4：选中整行插入该行前）：--position 未落在任何
     // 变量 token 上（无注入）时，在选中行行首插入一行位置标记日志，缩进跟随
     // 原行；空行 / 该行已注入过则跳过。这里不再要求 --var 为空——插件选中
@@ -647,6 +658,46 @@ class EngineAction : public ASTFrontendAction {
   }
 
  private:
+  // <sstream> include edit：已含 sstream include 则跳过（幂等）；否则插到
+  // 最后一条 #include 行之后（无 include 时插到文件开头）。行尾列语义与
+  // 观测插入一致（col = 行长+1，插在换行符之前）。
+  void addSstreamInclude(SourceManager &SM) {
+    const FileID fid = SM.getMainFileID();
+    StringRef buf = SM.getBufferData(fid);
+    bool has = false, anyInc = false;
+    size_t lastIncEnd = 0, pos = 0;
+    for (;;) {
+      size_t nl = buf.find('\n', pos);
+      size_t end = (nl == StringRef::npos) ? buf.size() : nl;
+      StringRef line = buf.slice(pos, end);
+      StringRef t = line.ltrim(" \t");
+      if (t.starts_with("#") &&
+          t.drop_front(1).ltrim(" \t").starts_with("include")) {
+        if (line.find("sstream") != StringRef::npos) has = true;
+        lastIncEnd = end;
+        anyInc = true;
+      }
+      if (nl == StringRef::npos) break;
+      pos = nl + 1;
+    }
+    if (has) return;
+    TextEdit e;  // file 留空 = 主文件：保持单文件输出协议不变成数组
+    if (anyInc) {
+      SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
+          static_cast<int>(lastIncEnd));
+      if (!at.isValid()) return;
+      e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
+      e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
+      e.text = "\n#include <sstream>";
+    } else {
+      e.start.line = 1;
+      e.start.col = 1;
+      e.text = "#include <sstream>\n";
+    }
+    e.end = e.start;
+    edits_->push_back(e);
+  }
+
   const CliArgs &args_;
   std::vector<TextEdit> *edits_;
   std::string *err_;
@@ -1015,7 +1066,7 @@ bool templateFallback(const CliArgs &args, std::vector<TextEdit> *edits,
   if (args.action == Action::kComment) {
     for (size_t i = 0; i < lines.size(); ++i) {
       const std::string &ln = lines[i];
-      if (ln.find("pengtest") == std::string::npos) continue;
+      if (ln.find(args.marker) == std::string::npos) continue;
       // 已注释的行跳过（幂等；与 --comment 的 "// " 标记一致）
       size_t p = ln.find_first_not_of(" \t");
       if (p != std::string::npos && ln[p] == '/' &&

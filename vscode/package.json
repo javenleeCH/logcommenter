@@ -68,6 +68,11 @@
           "type": "string",
           "default": "",
           "description": "compile_commands.json 绝对路径；留空时自动从当前文件目录向上逐级探测（结果缓存）"
+        },
+        "logcommenter.marker": {
+          "type": "string",
+          "default": "pengtest",
+          "description": "「注释日志」识别的日志标记字符串：字符串字面量中含该标记的日志语句才会被注释（对应 CLI --marker）"
         }
       }
     }

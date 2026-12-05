@@ -52,8 +52,13 @@ class CompileIndex {
  private:
   // 按已知 (offset,length) seek+read 单条条目
   bool readAt(size_t offset, size_t length, std::string *entryJson) const;
+  // 重建归一化查找表（normalizeCompare 后的键 → 原始键）。readEntry 的
+  // 归一匹配必须 O(log n)：逐条 normalizeCompare 线性扫描在 1GB 级条目数
+  // （数十万）下每次查询都要归一全部路径，"秒级定位"不成立。
+  void rebuildNorm();
   std::string jsonPath_;
   std::map<std::string, Entry> idx_;
+  std::map<std::string, std::string> norm_;
   std::time_t mtime_ = 0;
   // 文件大小：mtime 秒级精度下同秒重写（改内容）检测不到，补 size 双保险。
   long long size_ = 0;
