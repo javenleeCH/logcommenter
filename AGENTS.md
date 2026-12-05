@@ -63,6 +63,10 @@
 - compile_commands 用偏移索引（`.logc-idx`）seek+read 单条取参，绝不整载 1GB；
   索引按 mtime+size 双检失效。readEntry 的归一化匹配走预建 norm_ 表（O(log n)）：
   逐条 normalizeCompare 线性扫描在数十万条目下每次查询上百毫秒，"秒级定位"不成立。
+  **v4：相对 file 条目（gn/CMake 真实 db 常见，skia 3347 条全是）在建索引时
+  预计算绝对归一键（directory 拼接 + absolutePath + normalizeCompare，"a" 字段
+  随缓存持久化）**——没有它绝对路径查询落逐条 seek+read directory 的线性兜底，
+  skia 实测 ~100ms/查；有它 0.2ms。
 - 日志标记可自定义：CLI `--marker`（默认 pengtest），插件 `logcommenter.marker`；
   comment 的 AST 匹配与文本降级共用同一标记。
 - `--comment --file <目录>` 递归批量：有条目走 AST、无条目走文本降级；输出跨文件
@@ -140,6 +144,10 @@
 
 - `LOGCOMMENTER_DEBUG=1`：打印 resource-dir 解析结果与内置头命中，并让 clang 打印 include
   搜索路径（`-v`）。
+- `LOGC_TIMING=1`：分阶段耗时打 stderr（index/lookup/pch-decide/db-setup/
+  frontend+PCH/parse+match/teardown/TOTAL），诊断用不进 JSON 协议。
+  skia 实测结论：耗时 88–92% 在 parse+match（clang 解析主文件 + AST 匹配），
+  索引/查找/Setup 合计 <60ms；优化杠杆只在 PCH 与解析本身。
 - **PCH 前置头缓存**（解析加速，8s 级重模板头 → 3s 级）：首次运行后台 detach
   自调（`--logc-internal-pch` 隐藏旗标）构建，之后命中 `<db>.logc-pch/<hash>/`
   的 `preamble.hpp.pch`；哈希 = clang 版本 + resource-dir + 编译参数原文 +
@@ -168,7 +176,7 @@
   - lldb：`settings set target.source-map <编译机源码根> <本地 llvm-src 路径>`
   编译机源码根即 llvm-project 解压根：Linux 为 `/home/runner/work/<repo>/<repo>/llvm-project`，
   Windows 为 `D:\a\<repo>\<repo>\llvm-project`；本地路径为 `.toolchain-debug/llvm-src`。
-- compile_commands 索引缓存 `<db>.logc-idx`（v3）按 mtime+size 双检失效：mtime 只有秒级
+- compile_commands 索引缓存 `<db>.logc-idx`（v4）按 mtime+size 双检失效：mtime 只有秒级
   精度，同秒重写 db 靠 size 变化兜住；键在 saveCache 时必须 JSON 转义——v2 未转义时
   Windows 反斜杠路径经缓存往返被 loadCache 的转义解析吞掉 `\`，第二次查找必失败
   （B-group E2E 在 Windows 从未绿过即此因）。改了 compile_commands 后行为异常仍可先删它。

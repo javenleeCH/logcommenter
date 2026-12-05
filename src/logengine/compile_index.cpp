@@ -29,6 +29,7 @@ struct FileEntry {
   std::string path;
   size_t dirOff = 0;
   size_t dirLen = 0;
+  std::string dir;  // directory 值（反转义）：相对 file 预计算绝对键用
 };
 
 // 流式扫描 compile_commands.json：分块读取，内存占用 = 固定缓冲区 + 当前
@@ -68,9 +69,11 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
   bool has_file = false;
   std::size_t dir_off = 0, dir_len = 0;
   std::string file_path, file_buf, pending_key, key_buf;
+  std::string dir_path, dir_buf;
   bool capturing_key = false;
 
-  // 值捕获状态：file 需累积反转义内容；directory 只记原文区间。
+  // 值捕获状态：file 需累积反转义内容；directory 记原文区间 + 反转义内容
+  // （相对 file 条目预计算绝对归一键用，见 build）。
   enum Cap { kNone, kFile, kDir } cap = kNone;
   size_t val_start = 0;
 
@@ -79,6 +82,8 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
     dir_off = dir_len = 0;
     file_path.clear();
     file_buf.clear();
+    dir_path.clear();
+    dir_buf.clear();
     pending_key.clear();
     key_buf.clear();
     capturing_key = false;
@@ -95,12 +100,13 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
       if (in_str) {
         if (esc) {
           esc = false;
-          if (cap == kFile) {
+          if (cap == kFile || cap == kDir) {
             // JSON 转义还原：Windows 路径/命令里的反斜杠、转义引号需要原样保留
-            if (c == 'n') file_buf += '\n';
-            else if (c == 't') file_buf += '\t';
-            else if (c == 'r') file_buf += '\r';
-            else file_buf += c;  // \" \\ \/ 等原样保留后续字符
+            std::string &dst = (cap == kFile) ? file_buf : dir_buf;
+            if (c == 'n') dst += '\n';
+            else if (c == 't') dst += '\t';
+            else if (c == 'r') dst += '\r';
+            else dst += c;  // \" \\ \/ 等原样保留后续字符
           }
         } else if (c == '\\') {
           esc = true;
@@ -119,12 +125,16 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
           } else if (cap == kDir) {
             dir_off = val_start;
             dir_len = abs - val_start;  // 原文长度（转义序列按原样计数）
+            dir_path = std::move(dir_buf);
+            dir_buf.clear();
             cap = kNone;
           }
         } else if (capturing_key) {
           key_buf += c;
         } else if (cap == kFile) {
           file_buf += c;
+        } else if (cap == kDir) {
+          dir_buf += c;
         }
         continue;
       }
@@ -140,6 +150,7 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
           } else if (pending_key == "directory") {
             cap = kDir;
             val_start = abs + 1;
+            dir_buf.clear();
           } else {
             cap = kNone;
           }
@@ -168,7 +179,7 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
           if (depth == 0 && has_file) {
             // 条目区间含闭合 '}'（build 里 length = end - start + 1）
             out->push_back(FileEntry{entry_start, abs, std::move(file_path),
-                                     dir_off, dir_len});
+                                     dir_off, dir_len, std::move(dir_path)});
             resetEntry();
           }
         }
@@ -273,6 +284,8 @@ void CompileIndex::rebuildNorm() {
   for (auto &kv : idx_) {
     // first-wins：与旧线性扫描的命中顺序一致（重复归一键极少见）
     norm_.emplace(normalizeCompare(kv.first), kv.first);
+    if (!kv.second.absKey.empty())
+      norm_.emplace(kv.second.absKey, kv.first);
   }
 }
 
@@ -290,7 +303,13 @@ bool CompileIndex::build(const std::string &jsonPath, std::string *err) {
 
   idx_.clear();
   for (auto &e : entries) {
-    idx_[e.path] = {e.start, e.end - e.start + 1, e.dirOff, e.dirLen};
+    Entry ie{e.start, e.end - e.start + 1, e.dirOff, e.dirLen, {}};
+    // 相对 file + 绝对 directory：建索引时一次性预计算绝对归一键，
+    // 查询期 O(log n) 命中，不再落线性兜底（每条 seek+read directory）。
+    if (!isAbsolutePath(e.path) && isAbsolutePath(e.dir)) {
+      ie.absKey = normalizeCompare(absolutePath(joinPath(e.dir, e.path)));
+    }
+    idx_[e.path] = std::move(ie);
   }
   rebuildNorm();
   jsonPath_ = jsonPath;
@@ -361,23 +380,28 @@ bool CompileIndex::readAt(size_t off, size_t len,
 bool CompileIndex::saveCache(const std::string &cachePath) const {
   std::ofstream f(cachePath, std::ios::trunc);
   if (!f) return false;
-  // v3：键 JSON 转义修复（v2 未转义反斜杠路径，往返损坏）+ #src 状态行
-  // （json 的 msize/mtime 快照，供 isStale 双检）。旧缓存不兼容，loadCache
-  // 返回 false 由调用方重建。
-  f << "#logc-idx-v3\n";
+  // v4：相对 file 条目预计算绝对归一键（"a" 字段，skia 真实 db 全相对路径，
+  // 无此键绝对查询落线性兜底 ~100ms）。v3：键 JSON 转义修复 + #src 状态行。
+  // 旧缓存不兼容，loadCache 返回 false 由调用方重建。
+  f << "#logc-idx-v4\n";
   f << "#src " << size_ << " " << mtime_ << "\n";
-  for (auto &kv : idx_) {
-    // 键含反斜杠（Windows 路径）或引号时必须转义：loadCache 按 JSON 转义解析，
-    // 不转义则 "\x" 被当转义序列、反斜杠被吞，缓存往返后 key 损坏、查找失败。
-    std::string esc;
-    esc.reserve(kv.first.size() + 8);
-    for (char c : kv.first) {
-      if (c == '\\' || c == '"') esc += '\\';
-      esc += c;
+  // 键含反斜杠（Windows 路径）或引号时必须转义：loadCache 按 JSON 转义解析，
+  // 不转义则 "\x" 被当转义序列、反斜杠被吞，缓存往返后 key 损坏、查找失败。
+  auto esc = [](const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+      if (c == '\\' || c == '"') out += '\\';
+      out += c;
     }
-    f << "{\"f\":\"" << esc << "\",\"o\":" << kv.second.offset
+    return out;
+  };
+  for (auto &kv : idx_) {
+    f << "{\"f\":\"" << esc(kv.first) << "\",\"o\":" << kv.second.offset
       << ",\"l\":" << kv.second.length << ",\"d\":" << kv.second.dirOff
-      << ",\"dl\":" << kv.second.dirLen << "}\n";
+      << ",\"dl\":" << kv.second.dirLen;
+    if (!kv.second.absKey.empty()) f << ",\"a\":\"" << esc(kv.second.absKey) << "\"";
+    f << "}\n";
   }
   return f.good();
 }
@@ -389,7 +413,7 @@ bool CompileIndex::loadCache(const std::string &cachePath,
   // 版本检测 + #src 状态行（json 的 size/mtime 快照）：旧格式或缺失时返回
   // false，调用方走 build 重建。
   std::string firstLine;
-  if (!std::getline(f, firstLine) || firstLine != "#logc-idx-v3")
+  if (!std::getline(f, firstLine) || firstLine != "#logc-idx-v4")
     return false;
   std::string srcLine;
   if (!std::getline(f, srcLine) || srcLine.rfind("#src ", 0) != 0)
@@ -450,7 +474,8 @@ bool CompileIndex::loadCache(const std::string &cachePath,
     e.length = static_cast<size_t>(l);
     if (d > 0) e.dirOff = static_cast<size_t>(d);
     if (dl > 0) e.dirLen = static_cast<size_t>(dl);
-    idx_[file] = e;
+    e.absKey = val("a");
+    idx_[file] = std::move(e);
   }
   rebuildNorm();
   jsonPath_ = jsonPath;

@@ -272,6 +272,14 @@ TEST_CASE(index_read_relative_file_via_directory) {
   // 3) 缓存往返后 d/dl 字段保留，绝对路径仍能命中
   std::string cache = db + ".logc-idx";
   EXPECT_TRUE(idx.saveCache(cache));
+  // v4：相对 file 的绝对归一键（"a" 字段）必须随缓存持久化——skia 真实 db
+  // 全相对路径，缺它则绝对查询落逐条 seek+read 的线性兜底（实测 ~100ms）
+  {
+    std::ifstream cf(cache);
+    std::string ctxt((std::istreambuf_iterator<char>(cf)),
+                     std::istreambuf_iterator<char>());
+    EXPECT_CONTAINS(ctxt, "\"a\":\"");
+  }
   CompileIndex idx2;
   EXPECT_TRUE(idx2.loadCache(cache, db));
   EXPECT_TRUE(idx2.readEntry(src, &entry));

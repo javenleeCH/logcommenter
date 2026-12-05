@@ -17,6 +17,10 @@ class CompileIndex {
     size_t length = 0;
     size_t dirOff = 0;
     size_t dirLen = 0;
+    // 相对 file 条目预计算的绝对归一键（directory 拼接 + absolutePath +
+    // normalizeCompare）。真实 gn/CMake db 常存相对路径（skia 3347 条全是），
+    // 没有它绝对路径查询会落进逐条 seek+read 的线性兜底（实测 ~100ms）。
+    std::string absKey;
   };
 
   // 流式扫描 jsonPath，建立 file -> Entry 索引。offset 指向条目 '{'，

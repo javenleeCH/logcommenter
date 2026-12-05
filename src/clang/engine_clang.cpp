@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -49,6 +50,28 @@ using namespace clang::tooling;
 
 namespace logc {
 namespace {
+
+// LOGC_TIMING=1：分阶段耗时打到 stderr（诊断用，不进 JSON 协议）。
+// mark 输出"上一标记到此刻"的耗时；total 输出全程。
+struct PhaseTimer {
+  bool on = std::getenv("LOGC_TIMING") != nullptr;
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point last = t0;
+  void mark(const char *name) {
+    if (!on) return;
+    auto now = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[timing] %-16s %8.1f ms\n", name,
+                 std::chrono::duration<double, std::milli>(now - last).count());
+    last = now;
+  }
+  void total() {
+    if (!on) return;
+    auto now = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[timing] %-16s %8.1f ms\n", "TOTAL",
+                 std::chrono::duration<double, std::milli>(now - t0).count());
+  }
+};
+PhaseTimer *g_timer = nullptr;  // 单线程 CLI；EngineAction 回调用
 
 // 取 loc 所在行的前导空白（真实缩进，跟随上下文）。
 std::string lineIndentAt(const SourceManager &SM, SourceLocation loc) {
@@ -567,6 +590,8 @@ class EngineAction : public ASTFrontendAction {
   // ——即 -w 语义（仅 Warning，Error/Fatal 不受影响；cl/gcc 命令行风格都
   // 生效）。解析失败（缺头文件等）必须仍能浮出诊断。
   bool BeginSourceFileAction(CompilerInstance &CI) override {
+    // 上一标记(db-setup)到此刻 = ClangTool/CompilerInstance 初始化 + PCH 装载
+    if (g_timer) g_timer->mark("frontend+PCH");
     CI.getDiagnostics().setIgnoreAllWarnings(true);
     return true;
   }
@@ -679,6 +704,8 @@ class EngineAction : public ASTFrontendAction {
     if (edits_->empty() && err_) {
       *err_ = "no matching target found";
     }
+    // Begin 到此刻 = 主文件解析 + AST 匹配 + edit 收集
+    if (g_timer) g_timer->mark("parse+match");
   }
 
  private:
@@ -1194,14 +1221,19 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
     return false;
   }
   CompileIndex idx;
+  PhaseTimer tm;
+  g_timer = &tm;
   // 优先用持久化索引缓存（mtime 未变则跳过重扫 1GB）
   std::string cache = compileJson + ".logc-idx";
   if (!idx.loadCache(cache, compileJson) || idx.isStale()) {
     if (!idx.build(compileJson, err)) return false;
     idx.saveCache(cache);
   }
+  tm.mark("index");
   std::string entry;
-  if (!idx.readEntry(args.file, &entry)) {
+  bool found = idx.readEntry(args.file, &entry);
+  tm.mark("lookup");
+  if (!found) {
     // 规划 §6.1：编译参数缺失不再报错退出，降级为模板日志并提示（不中断操作）
     if (warn) {
       *warn = "file not found in compile_commands: " + args.file +
@@ -1232,6 +1264,7 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
       }
     }
   }
+  tm.mark("pch-decide");
   std::string tmpDb = writeSingleEntryDb(entry);
   if (tmpDb.empty()) {
     if (err) *err = "cannot create temp compile db";
@@ -1247,6 +1280,7 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
     return false;
   }
   std::vector<std::string> sources = {args.file};
+  tm.mark("db-setup");
   // 静态链接的 clang 无系统 resource-dir（编译期默认路径只在构建机上存在）。
   // 内置头（stddef.h 等）只从 <resource-dir>/include 查找，-isystem 对它们无效，
   // 因此 -resource-dir 必须指向直接包含 include/ 的版本目录（见 findResourceDir）。
@@ -1288,6 +1322,9 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
     rc = runTool(false);
   }
   std::remove(tmpDb.c_str());
+  tm.mark("teardown");
+  tm.total();
+  g_timer = nullptr;
   if (rc != 0 && err && err->empty()) {
     *err = "clang tool failed with code " + std::to_string(rc);
   }

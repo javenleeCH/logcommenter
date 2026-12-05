@@ -170,16 +170,20 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 | 指标 | 实测 |
 |---|---|
-| 冷启动（建索引 + 解析 GPU 重头文件 TU `GrPipeline.cpp`） | 3.6s |
-| 热索引 + PCH 命中 | 0.93s |
-| 热索引、禁用 PCH | 1.9s |
+| 冷启动（建索引 + 裸解析 GPU 重头文件 TU `GrPipeline.cpp`） | 1.9s（首次磁盘冷读 3.6s） |
+| 热索引 + PCH 命中 | 0.76s |
 | 索引文件 `.logc-idx` | 304KB（源 db 的 2.9%） |
+| 单条定位（相对路径 db，绝对路径查询） | 0.2ms |
 | 单文件 inject（Skia core/gpu TU，无 PCH 命中） | 1.3–1.8s |
 | 绑定层 pybind11 TU 冷解析（cl.exe 驱动） | 7.7s |
 | 目录级 strip（4 文件批量） | 31ms |
 
+分阶段耗时（`LOGC_TIMING=1`，GrPipeline.cpp）：**88–92% 在 clang 解析主文件 + AST 匹配**（裸解析 1715ms / PCH 命中 675ms）；索引构建 46ms、缓存加载 11ms、单条定位 0.2ms、其余 setup/teardown 合计 <100ms。优化杠杆只在 PCH 与解析本身。
+
 - 目标覆盖 `int` / `SkPixmap` 对象（地址兜底）/ `vector<const char*>` / `vector<int>`（容器内容打印 IIFE + 自动补 `<sstream>`）；全部 strip 后**字节级还原**、重复注入 **0 新 edit**。
-- 真实工程立刻暴露并已修复一个 P0：观测行用 `std::cout` 但 Skia TU 不 include `<iostream>` → apply 后编译不过。现引擎自动补 `#include <iostream> // [obs-auto]`（与 `<sstream>` 同机制），strip 连自动 include 一并移除，闭环保持字节级还原。回归：E2E O 组（`tests/e2e/noiostream_sample.cpp`）。
+- 真实工程暴露并已修复两个 P0：
+  1. 观测行用 `std::cout` 但 Skia TU 不 include `<iostream>` → apply 后编译不过。现引擎自动补 `#include <iostream> // [obs-auto]`（与 `<sstream>` 同机制），strip 连自动 include 一并移除。回归：E2E O 组。
+  2. gn 生成的 db 全相对路径，绝对路径查询落逐条 seek+read 的线性兜底（~100ms/查）。现建索引时预计算绝对归一键（索引 v4，`"a"` 字段持久化），定位 0.2ms。回归：`index_read_relative_file_via_directory` 单测。
 
 ## Release
 
