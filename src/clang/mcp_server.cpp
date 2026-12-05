@@ -16,7 +16,7 @@ namespace logc {
 namespace {
 
 constexpr const char *kProtocolVersion = "2024-11-05";
-constexpr const char *kServerVersion = "0.4.0";
+constexpr const char *kServerVersion = "0.5.0";
 
 JsonValue toolSchema(const char *name, const char *desc,
                      std::vector<std::pair<std::string, JsonValue>> props,
