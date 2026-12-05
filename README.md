@@ -10,7 +10,8 @@
 开发时经常临时加日志，上线前要批量清掉；排查时又想在某个变量/某一行就地加观测日志、看完再撤。logcommenter 把这两件事做成可逆的、语义感知的源码改写：
 
 1. **`--comment`**：把源码中带标记（默认 `pengtest`，`--marker` 自定义）的日志语句（函数调用 + `cout/cerr/clog` 流）自动注释掉——是注释不是删除，可逆。`--file` 传目录时递归批量处理。
-2. **`--inject`**：对选中变量注入一行观测日志，自动生成类型感知的打印表达式。
+2. **`--inject`**：对选中变量注入一行观测日志，自动生成类型感知的打印表达式；`--template` 可自定义日志形式（spdlog/printf/cerr 等，`{var}/{expr}/{type}` 占位符）。
+3. **`--strip`**：按 `"[obs]` 标记约定**整行移除**注入的观测日志（含被注释掉的观测行），纯文本、无需 compile_commands，支持目录批量——与 `--inject` 构成"加观测 → 撤观测"闭环，strip 后字节级还原。
 
 关键设计：**CLI 默认只做纯分析、输出 JSON TextEdit，不回写文件**。要不要落地由调用方（VSCode 插件薄壳 / 脚本）用 `applyEdit` 决定——分析工具与编辑器解耦。显式传 `--write` 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与 applyEdit 一致。
 
@@ -24,12 +25,17 @@
       --compile-commands <compile_commands.json> [--friend]
   logcommenter --comment --file <path|dir> --compile-commands <compile_commands.json>
       [--marker <str>]
+  logcommenter --strip --file <path|dir>
 
 选项:
   --inject / --comment        动作：注入观测日志 / 注释标记日志
-  --file PATH                 待处理源文件；--comment 时可为目录（递归批量，
+  --strip                     动作：整行移除观测日志（按 "[obs] 标记约定，
+                              纯文本、无需 compile_commands；支持目录）
+  --file PATH                 待处理源文件；--comment/--strip 时可为目录（递归批量，
                               无 compile_commands 条目的文件走文本降级）
   --marker STR                注释：日志标记字符串（默认 pengtest）
+  --template STR              注入：观测日志模板，{var}/{expr}/{type} 占位符
+                              （默认内置 std::cout 形式；应保留 "[obs] 前缀）
   --var NAME                  注入：要观测的变量名
   --position LINE:COL         注入：光标位置（1-based，可选，命中声明处或引用处）
   --friend                    注入：对象不可 << 且类型为用户可改的非模板类时，
@@ -51,7 +57,7 @@
                "text": "\n    std::cout << \"[obs] total=\" << total << std::endl;" } ] }
 ```
 
-TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符**之前**（1-based，`col=行长+1` 即行尾）。注入点为声明语句（含 `;`）之后，应用后即是合法 C++。
+TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符**之前**（1-based，`col=行长+1` 即行尾）；`start < end` 为区间替换（`--strip` 的整行删除即 `text` 为空的区间替换）。注入点为声明语句（含 `;`）之后，应用后即是合法 C++。
 
 ### 观测能力
 
@@ -152,10 +158,10 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：76 cases / 204 checks，覆盖格式表、TextEdit、偏移索引、CLI 参数（含 --marker）、edit 落盘（file_apply）与 PCH 指令层 preamble。
+- **单测**（`logcommenter_tests`）：89 cases / 244 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template）、edit 落盘（file_apply，含区间删除）、strip 与 PCH 指令层 preamble。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
-  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / PCH 等价性 / 降级）。
+  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；Linux 另跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / PCH 等价性 / 降级）。
 - **工具链构建**（`.github/workflows/toolchain.yml`，手动触发，`build_type` 可选 release/debug）：把静态 LLVM/Clang 构建安装并打包，上传到 `toolchain-llvm-<ver>` release asset。
 
 ## Release
@@ -164,8 +170,15 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 > macOS 暂不支持（现场编译 LLVM 冷编耗时过长），后续需要时可在 release.yml 补一行 matrix 加回。
 
+### 分发渠道
+
+- **VSCode 插件自动下载 CLI**：`logcommenter.cliPath` 留空时，插件优先用已自动下载的 CLI（globalStorage），其次 PATH；都没有则首次运行自动从 release latest 下载对应平台 zip 并解压（Windows 用 PowerShell Expand-Archive，Linux 用 unzip），无需手动装 CLI。
+- **Marketplace**：`.github/workflows/publish-vsmp.yml`（v* tag 触发，版本以 tag 为准）。需一次性准备 publisher 账号 + Azure DevOps PAT（Marketplace → Manage scope）并配置仓库 secret `VSCE_PAT`；未配置时跳过发布并 notice，不阻断其余发布链。
+- **scoop**（Windows）：manifest 见 `contrib/scoop/logcommenter.json`（含 autoupdate，随 release 自动跟进）。安装：`scoop install https://raw.githubusercontent.com/javenleeCH/logcommenter/main/contrib/scoop/logcommenter.json`。
+- **GitHub Packages / VSIX**：`publish-npm.yml` 照旧（npm 包 + VSIX 附加到 release）。
+
 ## 演进方向
 
-- **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志" → `child_process` 调 CLI → `applyEdit`（CLI 的 JSON TextEdit 输出即为对接协议）。
+- **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志"/"移除观测日志"（文件/目录）→ `child_process` 调 CLI → `applyEdit`；`logcommenter.template` 配置自定义观测模板；CLI 缺失时自动从 release 下载。
 - **私有成员观测**：`--friend` 已实现：类内注入 `friend operator<<` 声明，非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`）。局限：定义只写在当前主文件，其他 TU 只见到类内声明；跨 TU 使用该 `operator<<` 需把当前 TU 一起链接，否则缺定义。
 - **容器/成员级语义观测**：已实现 STL 容器内容打印（AST 类型分类，`src/clang/type_format.*`）；friend 注入的成员打印同样走 AST 分类。剩余方向：自定义类型的成员级展开（当前无 `operator<<` 的对象回退地址）、容器元素的 `operator<<` 实查（当前元素只做 AST 分类）。

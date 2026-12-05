@@ -26,6 +26,7 @@ add_library(logcommenter_core
   src/logengine/args.cpp
   src/logengine/preamble.cpp
   src/logengine/file_apply.cpp
+  src/logengine/strip.cpp
 )
 target_include_directories(logcommenter_core PUBLIC src)
 
@@ -39,6 +40,7 @@ add_executable(logcommenter_tests
   tests/test_args.cpp
   tests/test_preamble.cpp
   tests/test_file_apply.cpp
+  tests/test_strip.cpp
 )
 target_link_libraries(logcommenter_tests PRIVATE logcommenter_core)
 add_test(NAME core_tests COMMAND logcommenter_tests)

@@ -13,9 +13,13 @@ import * as vscode from 'vscode';
 import { execFile } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as https from 'https';
 import { byteColToUtf16, utf16ColToByte, normalizeGroups, EditGroup } from './protocol';
 
 const CLI_TIMEOUT_MS = 20000;
+// CLI 自动下载：GitHub release latest 的固定 asset 名（见 .github/workflows/release.yml）
+const RELEASE_BASE =
+  'https://github.com/javenleeCH/logcommenter/releases/latest/download/';
 
 let channel: vscode.OutputChannel | undefined;
 let _context: vscode.ExtensionContext | undefined;
@@ -27,6 +31,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('logcommenter.inject', () => inject(false)),
     vscode.commands.registerCommand('logcommenter.injectFriend', () => inject(true)),
     vscode.commands.registerCommand('logcommenter.comment', () => comment()),
+    vscode.commands.registerCommand('logcommenter.strip', (uri?: vscode.Uri) => strip(uri)),
     channel
   );
 }
@@ -90,6 +95,9 @@ function resolveCli(rootDir: string | undefined): CliResolved {
   const cfg = vscode.workspace.getConfiguration('logcommenter');
   let p = (cfg.get<string>('cliPath', '') || '').trim();
   if (!p) {
+    // 已自动下载过的 CLI 优先于 PATH（版本随 release 更新，行为可预期）
+    const auto = autoCliBin();
+    if (fs.existsSync(auto)) return { bin: auto };
     // Windows 下 CreateProcess 不展开 PATHEXT，裸名直接给 .exe；其他平台给可执行名
     const fallback = process.platform === 'win32' ? 'logcommenter.exe' : 'logcommenter';
     return { bin: fallback };
@@ -98,6 +106,96 @@ function resolveCli(rootDir: string | undefined): CliResolved {
   // 相对路径按 workspace 根解析（execFile 不带 shell，否则按 VSCode 进程 cwd 查找，易 ENOENT）
   if (!path.isAbsolute(abs) && rootDir) abs = path.resolve(rootDir, abs);
   return { bin: abs, configuredPath: abs };
+}
+
+// ---------------------------------------------------------------------------
+// CLI 自动下载（首次 ENOENT 时从 GitHub release latest 拉取，解压到 globalStorage）
+// ---------------------------------------------------------------------------
+
+function autoCliDir(): string {
+  return path.join(context().globalStorageUri.fsPath, 'cli');
+}
+
+function autoCliBin(): string {
+  return path.join(autoCliDir(),
+    process.platform === 'win32' ? 'logcommenter.exe' : 'logcommenter');
+}
+
+function downloadFile(url: string, dest: string, redirects = 0): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (redirects > 5) return reject(new Error('CLI 下载重定向过多'));
+    https.get(url, { headers: { 'User-Agent': 'logcommenter-vscode' } }, res => {
+      const sc = res.statusCode || 0;
+      if (sc >= 300 && sc < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, url).href;
+        return resolve(downloadFile(next, dest, redirects + 1));
+      }
+      if (sc !== 200) {
+        res.resume();
+        return reject(new Error('CLI 下载失败：HTTP ' + sc + '（' + url + '）'));
+      }
+      const out = fs.createWriteStream(dest);
+      res.pipe(out);
+      out.on('finish', () => out.close(() => resolve()));
+      out.on('error', reject);
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+function extractZip(zip: string, dest: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let cmd: string;
+    let args: string[];
+    if (process.platform === 'win32') {
+      // Windows release zip 由 Compress-Archive 打包（条目反斜杠分隔），
+      // unzip/bsdtar 不认，必须用 PowerShell Expand-Archive 解压
+      const q = (s: string) => "'" + s.replace(/'/g, "''") + "'";
+      cmd = 'powershell.exe';
+      args = ['-NoProfile', '-Command',
+        'Expand-Archive -LiteralPath ' + q(zip) + ' -DestinationPath ' + q(dest) + ' -Force'];
+    } else {
+      cmd = 'unzip';
+      args = ['-o', zip, '-d', dest];
+    }
+    execFile(cmd, args, { timeout: 120000, windowsHide: true }, (err, _o, stderr) => {
+      if (err) {
+        return reject(new Error('CLI 解压失败：' + ((stderr || '').trim() || err.message)));
+      }
+      resolve();
+    });
+  });
+}
+
+async function autoDownloadCli(): Promise<string> {
+  const bin = autoCliBin();
+  if (fs.existsSync(bin)) return bin;
+  if (process.platform !== 'win32' && process.platform !== 'linux') {
+    throw new Error('CLI 自动下载暂仅支持 Windows/Linux；macOS 请源码构建后设置 logcommenter.cliPath');
+  }
+  const asset = process.platform === 'win32'
+    ? 'logcommenter-windows-x86_64.zip' : 'logcommenter-linux-x86_64.zip';
+  const url = RELEASE_BASE + asset;
+  return vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification,
+    title: 'LogCommenter: 首次使用，正在从 GitHub release 下载 CLI…',
+    cancellable: false
+  }, async () => {
+    const dir = autoCliDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const zip = path.join(dir, asset);
+    channel?.appendLine('[auto] download ' + url);
+    await downloadFile(url, zip);
+    await extractZip(zip, dir);
+    fs.rmSync(zip, { force: true });
+    if (!fs.existsSync(bin)) {
+      throw new Error('CLI 下载包中未找到 ' + path.basename(bin) + '（release 资产布局变化？）');
+    }
+    if (process.platform !== 'win32') fs.chmodSync(bin, 0o755);
+    channel?.appendLine('[auto] CLI ready: ' + bin);
+    return bin;
+  });
 }
 
 function rootDir(): string | undefined {
@@ -135,39 +233,57 @@ interface CliResult {
   stderr: string;
 }
 
-function runCli(args: string[]): Promise<CliResult> {
+function execCliOnce(bin: string, args: string[]): Promise<CliResult> {
   return new Promise<CliResult>((resolve, reject) => {
-    const { bin, configuredPath } = resolveCli(rootDir());
-    // 配置了具体路径：前置存在性检查，避免 spawn ENOENT 的英文晦涩报错
-    if (configuredPath && !fs.existsSync(configuredPath)) {
-      return reject(new Error(
-        '配置的 CLI 不存在：' + configuredPath +
-        '。请检查设置 logcommenter.cliPath（填 logcommenter.exe 的绝对路径）；' +
-        '留空则从 PATH 查找 logcommenter.exe。'));
-    }
-    channel?.appendLine('$ ' + bin + ' ' + args.join(' '));
     execFile(bin, args, {
       timeout: CLI_TIMEOUT_MS,
       maxBuffer: 32 * 1024 * 1024,
       windowsHide: true
     }, (err, stdout, stderr) => {
-      if (err) {
-        if ((err as { killed?: boolean }).killed) {
-          return reject(new Error('CLI 超时（' + CLI_TIMEOUT_MS / 1000 + 's）'));
-        }
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') {
-          return reject(new Error(
-            '无法启动 CLI：' + bin + '（文件不存在或不在 PATH）。' +
-            '请在设置 logcommenter.cliPath 中填入 logcommenter.exe 的绝对路径；' +
-            'release 解压时须保持 lib/clang 目录与 exe 同级。'));
-        }
-        const msg = (stderr || '').trim();
-        return reject(new Error(msg ? msg.split('\n')[0] : err.message));
-      }
+      if (err) return reject(err);
       resolve({ stdout, stderr });
     });
   });
+}
+
+function friendlyExecError(bin: string, err: unknown): Error {
+  const e = err as NodeJS.ErrnoException & { killed?: boolean };
+  if (e.killed) return new Error('CLI 超时（' + CLI_TIMEOUT_MS / 1000 + 's）');
+  if (e.code === 'ENOENT') {
+    return new Error(
+      '无法启动 CLI：' + bin + '（文件不存在或不在 PATH，自动下载也未成功）。' +
+      '请在设置 logcommenter.cliPath 中填入 logcommenter.exe 的绝对路径；' +
+      'release 解压时须保持 lib/clang 目录与 exe 同级。');
+  }
+  const msg = ((err as { stderr?: string }).stderr || '').trim();
+  return new Error(msg ? msg.split('\n')[0] : (e.message || String(err)));
+}
+
+async function runCli(args: string[]): Promise<CliResult> {
+  const { bin, configuredPath } = resolveCli(rootDir());
+  // 配置了具体路径：前置存在性检查，避免 spawn ENOENT 的英文晦涩报错
+  if (configuredPath && !fs.existsSync(configuredPath)) {
+    throw new Error(
+      '配置的 CLI 不存在：' + configuredPath +
+      '。请检查设置 logcommenter.cliPath（填 logcommenter.exe 的绝对路径）；' +
+      '留空则自动下载或从 PATH 查找 logcommenter。');
+  }
+  channel?.appendLine('$ ' + bin + ' ' + args.join(' '));
+  try {
+    return await execCliOnce(bin, args);
+  } catch (err) {
+    // 未配置路径且 PATH 无 CLI → 首次自动下载 release 版并重试一次
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && !configuredPath) {
+      const auto = await autoDownloadCli();
+      channel?.appendLine('$ ' + auto + ' ' + args.join(' '));
+      try {
+        return await execCliOnce(auto, args);
+      } catch (err2) {
+        throw friendlyExecError(auto, err2);
+      }
+    }
+    throw friendlyExecError(bin, err);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +345,9 @@ async function inject(withFriend: boolean): Promise<void> {
       '--compile-commands', cc
     );
     if (withFriend) args.push('--friend');
+    const tmpl = (vscode.workspace.getConfiguration('logcommenter')
+      .get<string>('template', '') || '').trim();
+    if (tmpl) args.push('--template', tmpl);
     const { stdout, stderr } = await runCli(args);
     // 降级提示（CLI 的 warning：如编译参数缺失，已产出模板日志）
     const warn = stderr.trim();
@@ -275,6 +394,48 @@ async function comment(): Promise<void> {
       void vscode.window.showInformationMessage('LogCommenter: 未找到带 ' + marker + ' 标记的日志');
     } else {
       void vscode.window.setStatusBarMessage('LogCommenter: 已注释 ' + count + ' 处日志', 3000);
+    }
+  } catch (err) {
+    void vscode.window.showErrorMessage('LogCommenter: ' +
+      (err instanceof Error ? err.message : String(err)));
+  }
+}
+
+// 移除观测日志（--strip）：按 "[obs] 标记约定整行删除，纯文本、无需
+// compile_commands。editor/context 作用于当前文件；explorer/context 可作用于
+// 目录（递归批量，模态确认）或单个源文件。
+async function strip(target?: vscode.Uri): Promise<void> {
+  let file: string;
+  let isDir = false;
+  if (target) {
+    file = target.fsPath;
+    try {
+      isDir = fs.statSync(file).isDirectory();
+    } catch {
+      return void vscode.window.showErrorMessage('LogCommenter: 无法访问 ' + file);
+    }
+  } else {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return void vscode.window.showErrorMessage('LogCommenter: 请先打开文件');
+    file = editor.document.uri.fsPath;
+  }
+  if (isDir) {
+    const ok = await vscode.window.showWarningMessage(
+      'LogCommenter: 将递归移除目录内所有观测日志（按 "[obs] 标记整行删除，' +
+      '含被注释掉的观测行；friend 注入不受影响）。继续？',
+      { modal: true }, '继续');
+    if (ok !== '继续') return;
+  }
+  try {
+    const { stdout } = await runCli(['--strip', '--file', file]);
+    const groups = normalizeGroups(stdout);
+    const { ok: applied, count } = await applyEdits(groups);
+    if (!applied) return void vscode.window.showErrorMessage('LogCommenter: applyEdit 失败');
+    channel?.appendLine('-> 已移除 ' + count + ' 处观测日志');
+    if (count === 0) {
+      void vscode.window.showInformationMessage('LogCommenter: 未找到观测日志（"[obs] 标记）');
+    } else {
+      void vscode.window.setStatusBarMessage('LogCommenter: 已移除 ' + count + ' 处观测日志', 3000);
     }
   } catch (err) {
     void vscode.window.showErrorMessage('LogCommenter: ' +

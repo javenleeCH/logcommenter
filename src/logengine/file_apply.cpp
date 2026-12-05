@@ -123,34 +123,33 @@ WriteResult applyEditsToFiles(const std::string &file,
                      });
 
     for (const TextEdit *e : es) {
-      int ln = e->start.line;
-      // TextEdit 语义当前只有纯插入（start==end，见 text_edit.h 注释）。
-      // 万一未来出现区间替换，这里保守拒绝而不是静默错误。
-      if (!(e->start.line == e->end.line && e->start.col == e->end.col)) {
-        r.error = "unsupported range-replace edit at " + path + ":" +
-                  std::to_string(e->start.line);
-        return r;
-      }
-      if (ln < 1 || static_cast<size_t>(ln) > lines.size()) {
+      const int sl = e->start.line, el = e->end.line;
+      if (sl < 1 || el < sl || static_cast<size_t>(el) > lines.size()) {
         r.error = "edit position out of range: " + path + ":" +
-                  std::to_string(ln);
+                  std::to_string(sl);
         return r;
       }
-      std::string &line = lines[static_cast<size_t>(ln) - 1];
+      const size_t si = static_cast<size_t>(sl) - 1;
+      const size_t ei = static_cast<size_t>(el) - 1;
       // col 1-based 字节列；col=行长+1 → 行尾。多字节字符中间的列对不齐
       // 字符边界时回退（与插件 byteColToUtf16 的兜底一致），避免劈开
-      // UTF-8 序列。
-      size_t col = static_cast<size_t>(e->start.col);
-      if (col < 1) col = 1;
-      if (col > line.size() + 1) col = line.size() + 1;
-      while (col > 1 && static_cast<unsigned char>(line[col - 1]) >= 0x80 &&
-             static_cast<unsigned char>(line[col - 1]) < 0xC0) {
-        --col;  // 落在多字节字符中间 → 回退到字符起始字节
-      }
-      // 注入文本中的 \n 必须真正换行（等价于多条独立插入）：把该行按
-      // 插入点切开，text 里的 \n 拆成多行，行尾风格跟随目标文件。
-      std::string left = line.substr(0, col - 1);
-      std::string right = line.substr(col - 1);
+      // UTF-8 序列。start==end 退化为纯插入（left+right 即整行）；
+      // start<end 为区间替换/删除（--strip 的整行删除）。
+      auto clampCol = [](const std::string &line, int col) -> size_t {
+        size_t c = static_cast<size_t>(col < 1 ? 1 : col);
+        if (c > line.size() + 1) c = line.size() + 1;
+        while (c > 1 && static_cast<unsigned char>(line[c - 1]) >= 0x80 &&
+               static_cast<unsigned char>(line[c - 1]) < 0xC0) {
+          --c;  // 落在多字节字符中间 → 回退到字符起始字节
+        }
+        return c;
+      };
+      const size_t scol = clampCol(lines[si], e->start.col);
+      const size_t ecol = clampCol(lines[ei], e->end.col);
+      const std::string left = lines[si].substr(0, scol - 1);
+      const std::string right = lines[ei].substr(ecol - 1);
+      // 注入文本中的 \n 必须真正换行（等价于多条独立插入）：text 按 \n
+      // 拆成多行，行尾风格跟随目标文件。区间删除（--strip）text 为空。
       const std::string &raw = e->text;
       std::vector<std::string> mid;
       {
@@ -167,19 +166,18 @@ WriteResult applyEditsToFiles(const std::string &file,
         }
         mid.push_back(cur);  // 末段（不带换行）
       }
-      // 行数组内替换：line → left + mid[0], mid[1..n-2] …, mid[n-1] + right
+      // 行数组内替换：[si..ei] → left+mid[0], mid[1..n-2], mid[n-1]+right
       std::vector<std::string> replacement;
-      replacement.push_back(left + mid.front());
-      for (size_t i = 1; i + 1 < mid.size(); ++i) replacement.push_back(mid[i]);
-      std::string tail = mid.back() + right;
       if (mid.size() == 1) {
-        replacement.clear();
         replacement.push_back(left + mid.front() + right);
       } else {
-        replacement.push_back(tail);
+        replacement.push_back(left + mid.front());
+        for (size_t i = 1; i + 1 < mid.size(); ++i) replacement.push_back(mid[i]);
+        replacement.push_back(mid.back() + right);
       }
-      lines.erase(lines.begin() + (static_cast<size_t>(ln) - 1));
-      lines.insert(lines.begin() + (static_cast<size_t>(ln) - 1),
+      lines.erase(lines.begin() + static_cast<long>(si),
+                  lines.begin() + static_cast<long>(ei) + 1);
+      lines.insert(lines.begin() + static_cast<long>(si),
                    replacement.begin(), replacement.end());
     }
 

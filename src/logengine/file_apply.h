@@ -2,6 +2,7 @@
 // --write：把 TextEdit 协议直接落到磁盘（CLI 侧写文件能力）。
 // 语义与协议层（text_edit.h / vscode/src/protocol.ts）完全一致：
 //   - 纯插入 start==end：text 插到 (line,col) 之前；
+//   - 区间替换 start<end：[start,end) 换成 text（--strip 整行删除 text 为空）；
 //   - col 是 1-based UTF-8 字节列，col = 行字节长+1 表示行尾；
 //   - 多条 edit 同文件内按位置降序应用，行号互不影响；
 //   - 保持原文件行尾风格（CRLF/LF）与 UTF-8 BOM；

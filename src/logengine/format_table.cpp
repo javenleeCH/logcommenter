@@ -122,4 +122,33 @@ ObsFormat formatForType(const std::string &qualType, const std::string &var) {
   return f;
 }
 
+std::string renderObsTemplate(const std::string &tmpl, const std::string &var,
+                              const std::string &expr, const std::string &type,
+                              std::string *markerOut) {
+  std::string out;
+  out.reserve(tmpl.size() + expr.size());
+  bool markerSet = false;
+  for (size_t i = 0; i < tmpl.size();) {
+    if (tmpl.compare(i, 5, "{var}") == 0) {
+      out += var;
+      i += 5;
+    } else if (tmpl.compare(i, 6, "{expr}") == 0) {
+      if (markerOut && !markerSet) {
+        *markerOut = out;  // 首个 {expr} 之前的前缀作幂等标记
+        markerSet = true;
+      }
+      out += expr;
+      i += 6;
+    } else if (tmpl.compare(i, 6, "{type}") == 0) {
+      out += type;
+      i += 6;
+    } else {
+      out += tmpl[i];
+      ++i;
+    }
+  }
+  if (markerOut && !markerSet) *markerOut = out;
+  return out;
+}
+
 }  // namespace logc

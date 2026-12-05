@@ -1,0 +1,91 @@
+# 发布 VSCode 插件到 Visual Studio Marketplace。
+# 触发条件与 release.yml / publish-npm.yml 一致：手动触发或 push v* tag。
+#
+# 前置（用户侧一次性准备）：
+#   1. https://marketplace.visualstudio.com/manage 创建 publisher（须与
+#      vscode/package.json 的 publisher 字段一致：javenleeCH）
+#   2. Azure DevOps（https://dev.azure.com）→ User settings → Personal access
+#      tokens → New Token：Organization 选 All accessible organizations，
+#      Scope 勾选 Marketplace → Manage
+#   3. 仓库 Settings → Secrets → Actions 添加 VSCE_PAT = 上述 PAT
+# 未配置 VSCE_PAT 时本 workflow 跳过发布并 notice（不红），其余发布链不受影响。
+name: publish-vsmp
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag（如 v0.3.0），版本号以 tag 为准'
+        required: false
+        type: string
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    name: publish to Marketplace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install deps
+        working-directory: vscode
+        run: npm install --no-audit --no-fund
+
+      - name: Build (tsc)
+        working-directory: vscode
+        run: npm run build
+
+      - name: Run tests
+        working-directory: vscode
+        run: node --test dist/test/protocol.test.js
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync package version from tag
+        working-directory: vscode
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          VER="${TAG#v}"
+          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag '$TAG' 不是 vX.Y.Z 语义化版本，无法同步版本号"
+            exit 1
+          fi
+          echo "package.json version -> $VER"
+          npm pkg set version="$VER"
+
+      # ---- Marketplace 发布（缺 VSCE_PAT 跳过不红；已存在版本幂等跳过）----
+      - name: Publish to Marketplace
+        working-directory: vscode
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "::notice::未配置 VSCE_PAT secret，跳过 Marketplace 发布（配置方法见本文件头部注释）"
+            exit 0
+          fi
+          set +e
+          OUT=$(npx @vscode/vsce publish --no-dependencies -p "$VSCE_PAT" 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ $RC -ne 0 ]; then
+            if echo "$OUT" | grep -qi "already exists"; then
+              echo "::notice::该版本已存在于 Marketplace，跳过发布（幂等）"
+              exit 0
+            fi
+            exit $RC
+          fi

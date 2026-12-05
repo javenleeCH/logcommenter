@@ -5,7 +5,7 @@
 
 namespace logc {
 
-enum class Action { kInject, kComment, kNone };
+enum class Action { kInject, kComment, kStrip, kNone };
 
 struct CliArgs {
   Action action = Action::kNone;
@@ -15,6 +15,8 @@ struct CliArgs {
   int col = -1;          // inject 用：选中列（1-based）
   std::string compileJson;  // compile_commands.json 路径
   std::string marker = "pengtest";  // comment 用：日志标记字符串（--marker 自定义）
+  std::string tmpl;      // inject 用：观测日志模板（--template，{var}/{expr}/{type}
+                         // 占位符；空 = 内置 std::cout 形式）
   bool friend_ = false;     // inject 用：对象不可流式时注入 inline friend operator<<
                             // （改类所在头文件，需用户显式确认）
   bool write = false;       // --write：edit 直接写入目标文件（含跨文件 friend 头文件）

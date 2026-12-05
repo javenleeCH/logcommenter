@@ -56,6 +56,8 @@ CliArgs parseArgs(int argc, const char **argv) {
     } else if (arg == "--comment" || arg == "--action" && (argc > i + 1 &&
                std::string(argv[i + 1]) == "comment" && (++i, true))) {
       a.action = Action::kComment;
+    } else if (arg == "--strip") {
+      a.action = Action::kStrip;
     } else if (arg == "--file") {
       if (!next("--file", &a.file)) { a.error = "--file requires a path"; return a; }
     } else if (arg == "--var") {
@@ -75,6 +77,11 @@ CliArgs parseArgs(int argc, const char **argv) {
     } else if (arg == "--marker") {
       if (!next("--marker", &a.marker) || a.marker.empty()) {
         a.error = "--marker requires a non-empty string";
+        return a;
+      }
+    } else if (arg == "--template") {
+      if (!next("--template", &a.tmpl) || a.tmpl.empty()) {
+        a.error = "--template requires a non-empty string";
         return a;
       }
     } else if (arg == "--friend") {

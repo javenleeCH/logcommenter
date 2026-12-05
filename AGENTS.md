@@ -29,7 +29,10 @@
   （tsc → `dist/`，`node --test dist/test/protocol.test.js`；CI `plugin` job）。
   `src/extension.ts` 只做选区→CLI→applyEdit；`src/protocol.ts` 是协议层（字节列↔UTF-16
   换算 + JSON 归一），不依赖 vscode，改协议/换算必跑单测。CLI 路径解析规则：配置绝对路径
-  直接用；相对路径按 workspace 根解析；留空 Windows 回退 `logcommenter.exe`。
+  直接用；相对路径按 workspace 根解析；留空优先已自动下载的 CLI（globalStorage/cli），
+  其次 PATH（Windows 裸名 `logcommenter.exe`）；ENOENT 时自动从 release latest 下载
+  平台 zip 解压后重试一次（Windows 必须 PowerShell Expand-Archive——release zip 由
+  Compress-Archive 打包、条目反斜杠分隔，unzip/bsdtar 不认）。
 
 ## 产品与技术约束（源自 docs/PRODUCT_TECH_PLAN.md，改动不得违背）
 
@@ -37,8 +40,18 @@
   → LogEngine。不 fork clangd、不常驻进程、不与 clangd 抢内存。
 - CLI 默认只输出 1-based JSON TextEdit、不回写文件；落地与否由调用方 applyEdit 决定。
   显式传 --write 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与
-  applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、CRLF/BOM
-  保持、多行文本按目标行尾风格真实换行），实现见 src/logengine/file_apply.{h,cpp}。
+  applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、start<end
+  为区间替换、CRLF/BOM 保持、多行文本按目标行尾风格真实换行），实现见
+  src/logengine/file_apply.{h,cpp}。
+- `--strip`（加观测→撤观测闭环）：纯文本按行含 `"[obs]` 约定整行删除（含被注释的
+  观测行；friend 声明/定义不动），无需 compile_commands，支持目录批量；实现
+  `src/logengine/strip.{h,cpp}`（纯逻辑，BOM 由调用方剥离）。末行无换行时从上一行
+  行尾删起不留空尾行。自定义模板必须保留 `"[obs]` 前缀否则 strip 不识别。
+  回归：e2e_bgroup M 组（inject→strip 字节级还原 + 幂等）。
+- `--template`（自定义观测日志模板）：`{var}/{expr}/{type}` 单趟替换不递归
+  （`logengine/format_table::renderObsTemplate`）；不可流式时 {expr} 为地址形式；
+  幂等标记 = 首个 {expr} 前的渲染前缀（换模板即换约定，旧行不再匹配属预期）；
+  降级路径同样套模板（{type} 为空）。插件 `logcommenter.template`。回归：N 组。
 - compile_commands 用偏移索引（`.logc-idx`）seek+read 单条取参，绝不整载 1GB；
   索引按 mtime+size 双检失效。readEntry 的归一化匹配走预建 norm_ 表（O(log n)）：
   逐条 normalizeCompare 线性扫描在数十万条目下每次查询上百毫秒，"秒级定位"不成立。
@@ -102,6 +115,18 @@
   `dist/` 被 gitignore，npm pack 默认排除它，没有白名单发布的包里就没有 `main` 指向的
   编译产物；`.npmignore` 也解不掉（npm 会合并 `.npmignore` 与 `.gitignore` 规则）。
   **vsce 报错拒绝 `.vscodeignore` 与 `"files"` 并存**，故 `.vscodeignore` 已删，勿加回。
+
+## 分发（Marketplace / scoop / 自动下载）
+
+- `publish-vsmp.yml`（v* tag）：Marketplace 发布，版本以 tag 同步；需仓库 secret
+  `VSCE_PAT`（Azure DevOps PAT，Marketplace→Manage scope）+ publisher 账号
+  （package.json publisher=javenleeCH）。缺 secret 跳过并 notice 不红；已存在版本
+  grep "already exists" 幂等跳过。
+- scoop manifest：`contrib/scoop/logcommenter.json`（Windows-only，含 checkver/
+  autoupdate 随 release 跟进；hash 为对应 tag 资产 SHA256，发新版后由 autoupdate 刷新）。
+- 插件自动下载依赖 release latest 资产名 `logcommenter-{windows,linux}-x86_64.zip`
+  （release.yml）；**新功能要可被自动下载拿到，必须发新 tag**——latest 指向旧 release
+  时插件 strip/template 命令会报 unknown option。
 
 ## 调试
 

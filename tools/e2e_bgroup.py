@@ -17,6 +17,9 @@
      <sstream> include edit；apply 后副本可编译；重复注入幂等
   K. --marker 自定义标记：MYTAG 命中、默认 pengtest 不命中
   L. --comment 目录批量：AST + 文本降级混合、跨文件数组、--write、幂等
+  M. --strip 闭环：注入→strip 字节级还原、无需 compile_commands、幂等、
+     目录形态跨文件数组且干净文件不受影响
+  N. --template 自定义模板：cerr 渲染、apply 后可编译、同模板幂等、strip 可移除
 
 """
 import glob
@@ -345,6 +348,115 @@ def main():
         fail("batch comment not idempotent: %s" % json.dumps(d))
     shutil.rmtree(batch_dir, ignore_errors=True)
     clean(cc_b)
+
+    # M) --strip 闭环：注入 → strip 后字节级还原原文件；无需 compile_commands；
+    #    重复 strip 幂等；目录形态输出跨文件数组且干净文件不受影响。
+    ssrc = os.path.join(e2e_dir, "strip_sample.cpp")
+    orig_bytes = ("#include <iostream>\n"
+                  "int main() {\n"
+                  "  int total = 42;\n"
+                  "  double rate = 0.5;\n"
+                  "  return 0;\n"
+                  "}\n").encode("utf-8")
+    with open(ssrc, "wb") as f:
+        f.write(orig_bytes)
+    cc_s = os.path.join(e2e_dir, "cc_strip.json")
+    with open(cc_s, "w", encoding="utf-8") as f:
+        json.dump([{"file": ssrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % ssrc}], f)
+    sapplied = os.path.join(e2e_dir, "strip_applied.cpp")
+    shutil.copyfile(ssrc, sapplied)
+    cc_sa = os.path.join(e2e_dir, "cc_strip_applied.json")
+    with open(cc_sa, "w", encoding="utf-8") as f:
+        json.dump([{"file": sapplied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % sapplied}], f)
+    for var in ("total", "rate"):
+        run(exe, ["--inject", "--file", sapplied, "--var", var, "--write",
+                  "--compile-commands", cc_sa])
+    if b"[obs]" not in open(sapplied, "rb").read():
+        fail("strip setup: inject --write produced no obs lines")
+    d = run(exe, ["--strip", "--file", sapplied])  # 故意不带 compile-commands
+    if not isinstance(d, dict) or not d["edits"]:
+        fail("strip should emit deletion edits: %s" % json.dumps(d))
+    for e in d["edits"]:
+        if e["text"] != "" or e["range"]["end"] == e["range"]["start"]:
+            fail("strip edit must be a whole-line deletion: %s" % e)
+    run(exe, ["--strip", "--file", sapplied, "--write"])
+    if open(sapplied, "rb").read() != orig_bytes:
+        fail("strip did not restore original bytes")
+    d = run(exe, ["--strip", "--file", sapplied])
+    if d["edits"]:
+        fail("strip not idempotent: %s" % json.dumps(d))
+    # 还原后可再次注入（闭环）
+    d = run(exe, ["--inject", "--file", sapplied, "--var", "total",
+                  "--compile-commands", cc_sa])
+    if not d["edits"]:
+        fail("re-inject after strip produced nothing")
+    # 目录形态：注入文件 + 干净文件；strip 目录输出跨文件数组，干净文件不动
+    sdir = os.path.join(e2e_dir, "strip_tmp")
+    os.makedirs(sdir, exist_ok=True)
+    s1 = os.path.join(sdir, "a.cpp")
+    s2 = os.path.join(sdir, "clean.cpp")
+    shutil.copyfile(ssrc, s1)
+    shutil.copyfile(ssrc, s2)
+    cc_sd = os.path.join(e2e_dir, "cc_strip_dir.json")
+    with open(cc_sd, "w", encoding="utf-8") as f:
+        json.dump([{"file": s1, "directory": sdir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % s1}], f)
+    run(exe, ["--inject", "--file", s1, "--var", "total", "--write",
+              "--compile-commands", cc_sd])
+    d = run(exe, ["--strip", "--file", sdir])
+    if not isinstance(d, list) or len(d) != 1:
+        fail("dir strip should emit 1 file group (clean file untouched): %s"
+             % json.dumps(d))
+    run(exe, ["--strip", "--file", sdir, "--write"])
+    if open(s1, "rb").read() != orig_bytes:
+        fail("dir strip did not restore injected file")
+    if open(s2, "rb").read() != orig_bytes:
+        fail("dir strip touched clean file")
+    shutil.rmtree(sdir, ignore_errors=True)
+    os.remove(sapplied)
+    os.remove(ssrc)
+    clean(cc_s, cc_sa, cc_sd)
+
+    # N) --template 自定义观测模板：cerr 形式渲染 {var}/{expr}；apply 后可编译；
+    #    同模板重复注入幂等；strip 可按 "[obs] 约定移除还原。
+    tmpl = 'std::cerr << "[obs] {var}=" << {expr} << std::endl;'
+    nsrc = os.path.join(e2e_dir, "tmpl_sample.cpp")
+    with open(nsrc, "wb") as f:
+        f.write(orig_bytes)
+    cc_n = os.path.join(e2e_dir, "cc_tmpl.json")
+    with open(cc_n, "w", encoding="utf-8") as f:
+        json.dump([{"file": nsrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % nsrc}], f)
+    d = run(exe, ["--inject", "--file", nsrc, "--var", "total",
+                  "--template", tmpl, "--compile-commands", cc_n])
+    t = json.dumps(d)
+    if "std::cerr" not in t or "[obs] total=" not in t or "std::cout" in t:
+        fail("template render wrong: %s" % t)
+    napplied = os.path.join(e2e_dir, "tmpl_applied.cpp")
+    shutil.copyfile(nsrc, napplied)
+    cc_na = os.path.join(e2e_dir, "cc_tmpl_applied.json")
+    with open(cc_na, "w", encoding="utf-8") as f:
+        json.dump([{"file": napplied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" %
+                    napplied}], f)
+    run(exe, ["--inject", "--file", napplied, "--var", "total",
+              "--template", tmpl, "--write", "--compile-commands", cc_na])
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", napplied],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("template applied copy does not compile:\n%s" % r.stderr)
+    d = run(exe, ["--inject", "--file", napplied, "--var", "total",
+                  "--template", tmpl, "--compile-commands", cc_na])
+    if d["edits"]:
+        fail("template inject not idempotent: %s" % json.dumps(d))
+    run(exe, ["--strip", "--file", napplied, "--write"])
+    if open(napplied, "rb").read() != orig_bytes:
+        fail("strip did not remove template obs lines")
+    os.remove(nsrc)
+    os.remove(napplied)
+    clean(cc_n, cc_na)
 
     clean(hdr_e2e, applied, cc_path, applied_cc)
     print("E2E B-group (lookup/friend/multi-file/idempotent/fallback) OK")

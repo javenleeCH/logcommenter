@@ -89,6 +89,26 @@ TEST_CASE(args_marker_default_and_custom) {
   EXPECT_FALSE(e.error.empty());
 }
 
+TEST_CASE(args_strip_action) {
+  auto a = parseVec({"prog", "--strip", "--file", "src"});
+  EXPECT_TRUE(a.error.empty());
+  EXPECT_EQ(static_cast<int>(a.action), static_cast<int>(Action::kStrip));
+  EXPECT_EQ_STR(a.file, "src");
+}
+
+TEST_CASE(args_template_custom) {
+  auto a = parseVec({"prog", "--inject", "--var", "x", "--file", "a.cpp",
+                     "--compile-commands", "cc.json", "--template",
+                     "SPDLOG_INFO(\"[obs] {var}={}\", {expr});"});
+  EXPECT_TRUE(a.error.empty());
+  EXPECT_EQ_STR(a.tmpl, "SPDLOG_INFO(\"[obs] {var}={}\", {expr});");
+  // 缺值 / 空串必须报错而不是静默回退默认
+  auto m = parseVec({"prog", "--inject", "--template"});
+  EXPECT_FALSE(m.error.empty());
+  auto e = parseVec({"prog", "--inject", "--template", ""});
+  EXPECT_FALSE(e.error.empty());
+}
+
 TEST_CASE(args_unknown_option) {
   std::vector<const char *> v = {"prog", "--bogus"};
   auto a = parseVec(v);

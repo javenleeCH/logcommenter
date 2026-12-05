@@ -377,7 +377,15 @@ class Observer : public MatchFinder::MatchCallback {
     }
     std::string line;
     std::string marker;  // 已注入幂等标记（见 alreadyObserved）
-    if (fmt.streamable) {
+    if (!args_.tmpl.empty()) {
+      // 自定义模板（--template）：{var}/{expr}/{type} 单趟替换；不可流式
+      // 时 {expr} 为地址形式。幂等标记 = 首个 {expr} 前的渲染前缀（模板
+      // 变更后旧观测行不再匹配，属预期：换模板即换约定）。
+      const std::string expr =
+          fmt.streamable ? fmt.expr : "(const void*)&" + var;
+      line = renderObsTemplate(args_.tmpl, var, expr, type, &marker);
+      if (marker.empty()) marker = line;
+    } else if (fmt.streamable) {
       line = "std::cout << \"[obs] " + var + "=\" << " + fmt.expr +
              " << std::endl;";
       marker = "\"[obs] " + var + "=\"";
@@ -1118,7 +1126,11 @@ bool templateFallback(const CliArgs &args, std::vector<TextEdit> *edits,
     else break;
   }
   std::string log, marker;
-  if (!var.empty()) {
+  if (!var.empty() && !args.tmpl.empty()) {
+    // 降级路径同样套用自定义模板：无 AST，{expr} 统一地址形式、{type} 为空
+    log = renderObsTemplate(args.tmpl, var, "(const void*)&" + var, "", &marker);
+    if (marker.empty()) marker = log;
+  } else if (!var.empty()) {
     // 变量模板：没有 AST 就不知道类型能否 <<；为保证插入后仍可编译，统一用
     // 地址形式（任何类型都成立），提示里说明这是未做 AST 解析的占位观测。
     log = "std::cout << \"[obs] " + var + " (ptr)=\" << (const void*)&" + var +

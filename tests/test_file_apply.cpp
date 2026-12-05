@@ -175,17 +175,50 @@ TEST_CASE(file_apply_last_line_no_trailing_newline) {
   cleanup({p});
 }
 
-TEST_CASE(file_apply_range_edit_rejected) {
-  // 协议当前只有纯插入；区间替换应拒绝而非静默写错
+TEST_CASE(file_apply_range_replace_and_delete) {
+  // 区间替换：[1:1,1:4) "int" → "X"
   std::string p = tmpPath("range.cpp");
   writeRaw(p, "int a;\n");
   TextEdit e = mkEdit(1, 1, "X");
   e.end.line = 1;
   e.end.col = 4;
   auto r = applyEditsToFiles(p, {e});
-  EXPECT_FALSE(r.ok);
-  EXPECT_CONTAINS(r.error, "range-replace");
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "X a;\n");
   cleanup({p});
+
+  // 整行删除（--strip 形态）：[2:1,3:1) text 空 → 第 2 行连同换行消失
+  std::string q = tmpPath("del.cpp");
+  writeRaw(q, "a\nb\nc\n");
+  TextEdit d = mkEdit(2, 1, "");
+  d.end.line = 3;
+  d.end.col = 1;
+  r = applyEditsToFiles(q, {d});
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(q), "a\nc\n");
+  cleanup({q});
+
+  // 末行无换行的整行删除：从上一行行尾删起，不留空尾行
+  std::string s = tmpPath("delnonl.cpp");
+  writeRaw(s, "a\nb");
+  TextEdit t = mkEdit(1, 2, "");
+  t.end.line = 2;
+  t.end.col = 2;
+  r = applyEditsToFiles(s, {t});
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(s), "a");
+  cleanup({s});
+
+  // end 越界必须报错
+  std::string u = tmpPath("delbad.cpp");
+  writeRaw(u, "a\n");
+  TextEdit v = mkEdit(1, 1, "");
+  v.end.line = 5;
+  v.end.col = 1;
+  r = applyEditsToFiles(u, {v});
+  EXPECT_FALSE(r.ok);
+  EXPECT_CONTAINS(r.error, "out of range");
+  cleanup({u});
 }
 
 TEST_CASE(file_apply_same_line_multi_edits) {
