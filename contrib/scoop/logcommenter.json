@@ -1,12 +1,12 @@
 {
-    "version": "0.4.0",
-    "description": "C++ 源码日志工具：类型感知观测日志注入 / 一键注释 / 移除（基于 Clang/LibTooling 的短生命周期 CLI）",
+    "version": "0.5.0",
+    "description": "C++ 源码日志工具：类型感知观测日志注入 / 一键注释 / 移除（基于 Clang/LibTooling；--mcp 常驻服务模式 AST 缓存加速）",
     "homepage": "https://github.com/javenleeCH/logcommenter",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/javenleeCH/logcommenter/releases/download/v0.4.0/logcommenter-windows-x86_64.zip",
-            "hash": "27161874c52a46d43e4c7ed54790c40eb13a89a21f31c412800049e8c0792fd8"
+            "url": "https://github.com/javenleeCH/logcommenter/releases/download/v0.5.0/logcommenter-windows-x86_64.zip",
+            "hash": "21fb24cb27e122946732d3df4f7fbb6c34632a3091755dfb61e9b414cf3b14a4"
         }
     },
     "bin": "logcommenter.exe",
