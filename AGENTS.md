@@ -2,6 +2,13 @@
 
 面向 coding agent 的仓库工作须知：构建/测试命令、关键机制、历史踩坑。
 
+## 交付约定（用户长期指令）
+
+- 每次更改结束必须：全量回归绿 → commit → **push origin main** → 给出**项目评分**
+  （价值/功能/代码质量/测试/性能/文档/生态等维度，随本次改动更新分数与依据）。
+- 推送走 SSH（origin 已配 git@github.com:...；https 需代理且 OAuth token 缺
+  workflow scope）。gh CLI 需 `$env:HTTPS_PROXY='http://127.0.0.1:7890'`。
+
 ## 构建与测试
 
 - 完整构建（消费预编译 LLVM/Clang 23 静态工具链，不再从源码构建 LLVM）：
