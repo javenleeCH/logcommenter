@@ -65,6 +65,13 @@
   （CLI 与会话共用，EnginePrep RAII 清理 tmpDb）——改取参/降级/PCH 逻辑只改这一处。
   实现 src/clang/mcp_server.{h,cpp} + ops.{h,cpp}（comment 批量/strip 与 CLI 共用）
   + logengine/json.{h,cpp}（协议 JSON，纯逻辑有单测）。
+  **引擎层已拆分**（原 engine_clang.cpp 巨石）：engine_clang.cpp（公共入口
+  runClangEngine + prepareEngine + 参数清洗/文本降级）、engine_match.cpp
+  （Observer/matcher/finalizeEdits/ClangTool Action 与执行路径/缓存 AST 重匹配）、
+  engine_pch.cpp（resource-dir/PCH 缓存/buildPchCache）、engine_session.cpp
+  （EngineSession/LRU/内存预算/runSessionEngine）；跨 TU 共享声明在
+  engine_internal.h（内部头，非公共 API；跨 TU 函数一律 logc 作用域，
+  匿名 namespace 只包文件内私有）。
   回归：tools/e2e_mcp.py（CI ast job 双平台：协议/缓存命中省时/多目标/write+strip
   闭环/错误协议）。改会话路径后必跑 e2e_mcp + e2e_apply_check + e2e_bgroup。
 - CLI 默认只输出 1-based JSON TextEdit、不回写文件；落地与否由调用方 applyEdit 决定。
@@ -118,7 +125,7 @@
   不得再用于引擎侧类型判定（char16_t*、函数指针等会误判）。
 - 幂等（产品要求）：`--comment` 天然跳过已注释语句；`--inject` 不得重复注入——
   单次调用内已按 canonical decl 去重；**跨调用**由 `alreadyObserved()`
-  （`src/clang/engine_clang.cpp`，插入点后至多两行内匹配该变量的 `[obs]` 标记）
+  （`src/clang/engine_match.cpp`，插入点后至多两行内匹配该变量的 `[obs]` 标记）
   跳过已注入语句；回环幂等由 `tools/e2e_apply_check.py` 与 `tools/e2e_bgroup.py`
   的 E2E 覆盖（应用 edit 后重新注入不产生新 edit）。
 - 对象观测优先级：有 `operator<<` 直接流式；用户可改类走 friend 注入（需用户显式确认，
@@ -131,7 +138,7 @@
   不能只给 exe 所在目录；clang 只从 `<resource-dir>/include` 找 builtin 头（stddef.h 等），
   `-isystem` 对它们无效。
 - 版本目录命名有两套：打包/预编译工具链用完整版本（`23.1.3`）；LLVM 构建树用仅 major（`23`，
-  由 `get_clang_resource_dir` 决定）。`findResourceDir`（`src/clang/engine_clang.cpp`）按
+  由 `get_clang_resource_dir` 决定）。`findResourceDir`（`src/clang/engine_pch.cpp`）按
   `<exeDir>/lib/clang/<ver>` → 编译期 bake 的 `LOGC_LLVM_BIN_DIR`（默认 "."）→ `<exeDir>` 兜底探测，
   优先精确匹配 `CLANG_VERSION_STRING`，否则接受任何含 `include/stddef.h` 的版本目录。
 - 预编译工具链的内置头已随 `cmake --install` 安装到 `.toolchain/lib/clang/<ver>/include`；
@@ -215,7 +222,7 @@
      delete 旧 owned client——传静态/栈对象会被 delete，堆损坏（0xC0000374）。
      错误判定不受影响：CaptureDiagsKind::All 把诊断存进 ASTUnit，
      hasErrorOccurred 照常工作。
-  3. engine_clang.cpp 引 windows.h（RSS 估算用 psapi）必须先定义 NOMINMAX——
+  3. engine_session.cpp 引 windows.h（RSS 估算用 psapi）必须先定义 NOMINMAX——
      min/max 宏会破坏 LLVM 头（numeric_limits::max() 编译错误 C2589）。
 - 想单步进入 LLVM/Clang 库内部：`./build.sh debug`（或手动下载 `.toolchain-debug` 并以
   `unix-default-debug` / `windows-msvc-debug` preset 以 Debug 编译）。普通断点只在自己代码里时，release 版即可。

@@ -65,6 +65,9 @@ if(LOGCOMMENTER_BUILD_AST)
 
   add_library(logcommenter_engine
     src/clang/engine_clang.cpp
+    src/clang/engine_match.cpp
+    src/clang/engine_pch.cpp
+    src/clang/engine_session.cpp
     src/clang/type_format.cpp
     src/clang/ops.cpp
     src/clang/mcp_server.cpp)

@@ -83,7 +83,11 @@ src/
 │   ├── compile_index.*     # 偏移索引 + 持久化缓存（.logc-idx）
 │   └── args.*              # CLI 参数解析（--var / --position / --mcp）
 ├── clang/
-│   ├── engine_clang.*      # LibTooling AST 适配层：注释/注入 matcher + 会话 AST 缓存
+│   ├── engine_clang.*      # 公共入口：runClangEngine 分派 + prepareEngine 共用准备 + 参数清洗/降级
+│   ├── engine_match.cpp    # AST 匹配与 edit 产出：Observer/matcher/finalizeEdits/ClangTool 路径
+│   ├── engine_pch.cpp      # PCH 前置头缓存 + resource-dir 探测 + buildPchCache
+│   ├── engine_session.cpp  # MCP 会话：索引常驻 + ASTUnit LRU 缓存（内存预算）
+│   ├── engine_internal.h   # 引擎层内部共享声明（非公共 API）
 │   ├── ops.*               # 文件/目录级操作（comment 批量 / strip），CLI 与 MCP 共用
 │   ├── mcp_server.*        # MCP stdio 服务（JSON-RPC 2.0，三个 tool）
 │   └── type_format.*       # AST 类型分类 → 观测表达式（容器内容打印）
