@@ -251,8 +251,10 @@
   Windows 反斜杠路径经缓存往返被 loadCache 的转义解析吞掉 `\`，第二次查找必失败
   （B-group E2E 在 Windows 从未绿过即此因）。改了 compile_commands 后行为异常仍可先删它。
 - B-group E2E（`tools/e2e_bgroup.py`）双平台跑（CI ast job 不再 Linux-only）：
-  clang++ 解析顺序 `LOGC_CLANGXX` > PATH > 仓库 `.toolchain/bin`——Windows 本机与
-  runner 都没有系统 clang++，用 fetch 下来的预编译工具链即可。
+  clang++ 解析顺序 `LOGC_CLANGXX` > 仓库 `.toolchain/bin`（Windows 优先于 PATH）> PATH。
+  **Windows 必须优先用仓库工具链**：runner PATH 预装的 LLVM 版本随镜像变（曾为 20），
+  低于已装 MSVC STL 的最低要求时 `yvals_core.h` 直接 `STL1000: expected Clang 22 or newer`
+  编译失败（B 组 C 场景编译校验即红）；用与引擎同版本的 `.toolchain/bin/clang++.exe` 才稳。
 - compile_commands 路径匹配：比较必须走 `normalizeCompare`（统一斜杠 + Windows 盘符/路径段
   小写折叠，Linux 保持大小写敏感）。VSCode `document.uri.fsPath` 返回小写盘符 `d:\...`，
   而条目常存大写 `D:/...`；`_fullpath`/GetFullPathName 保留盘符原始大小写、不折叠，只统一

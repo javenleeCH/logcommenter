@@ -37,15 +37,25 @@ def fail(msg):
 
 
 def find_clangxx():
-    """clang++ 解析：环境变量 LOGC_CLANGXX > PATH > 仓库 .toolchain/bin。
-    Windows 本机与 CI 都没有系统 clang++，但 fetch 的预编译工具链里有；
-    开发机把工具链加进 PATH 或设 LOGC_CLANGXX 亦可。"""
-    cc = os.environ.get("LOGC_CLANGXX") or shutil.which("clang++")
+    """clang++ 解析：LOGC_CLANGXX > 仓库 .toolchain/bin > PATH。
+    Windows 上仓库工具链优先于 PATH：runner 的 PATH 预装 LLVM（版本随镜像变，
+    曾为 20），低于已装 MSVC STL 的最低 Clang 要求时 yvals_core.h 直接
+    STL1000（expected Clang 22 or newer）编译失败；用与引擎同版本的工具链才稳。
+    其余平台保持 PATH 优先（Linux CI 用系统 clang++）。"""
+    cc = os.environ.get("LOGC_CLANGXX")
     if cc:
         return cc
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for name in ("clang++.exe", "clang++"):
-        cand = os.path.join(root, ".toolchain", "bin", name)
+    cands = [os.path.join(root, ".toolchain", "bin", n)
+             for n in ("clang++.exe", "clang++")]
+    if os.name == "nt":
+        for cand in cands:
+            if os.path.exists(cand):
+                return cand
+    cc = shutil.which("clang++")
+    if cc:
+        return cc
+    for cand in cands:
         if os.path.exists(cand):
             return cand
     return None
@@ -158,7 +168,7 @@ def main():
         f.write(content)
     cc = find_clangxx()
     if not cc:
-        fail("clang++ not found (LOGC_CLANGXX / PATH / .toolchain/bin); "
+        fail("clang++ not found (LOGC_CLANGXX / .toolchain/bin / PATH); "
              "cannot verify applied copy compiles")
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
                         applied], capture_output=True, text=True, encoding="utf-8")
