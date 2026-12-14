@@ -86,7 +86,7 @@
   （EngineSession/LRU/内存预算/runSessionEngine）；跨 TU 共享声明在
   engine_internal.h（内部头，非公共 API；跨 TU 函数一律 logc 作用域，
   匿名 namespace 只包文件内私有）。
-  回归：tools/e2e_mcp.py（CI ast job 双平台：协议/缓存命中省时/多目标/write+strip
+  回归：tools/e2e_mcp.py（CI ast job 三平台：协议/缓存命中省时/多目标/write+strip
   闭环/错误协议）。改会话路径后必跑 e2e_mcp + e2e_apply_check + e2e_bgroup。
 - CLI 默认只输出 1-based JSON TextEdit、不回写文件；落地与否由调用方 applyEdit 决定。
   显式传 --write 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与
@@ -310,7 +310,7 @@
   精度，同秒重写 db 靠 size 变化兜住；键在 saveCache 时必须 JSON 转义——v2 未转义时
   Windows 反斜杠路径经缓存往返被 loadCache 的转义解析吞掉 `\`，第二次查找必失败
   （B-group E2E 在 Windows 从未绿过即此因）。改了 compile_commands 后行为异常仍可先删它。
-- B-group E2E（`tools/e2e_bgroup.py`）双平台跑（CI ast job 不再 Linux-only）：
+- B-group E2E（`tools/e2e_bgroup.py`）三平台跑（CI ast job 不再 Linux-only）：
   clang++ 解析顺序 `LOGC_CLANGXX` > 仓库 `.toolchain/bin`（Windows 优先于 PATH）> PATH。
   **Windows 必须优先用仓库工具链**：runner PATH 预装的 LLVM 版本随镜像变（曾为 20），
   低于已装 MSVC STL 的最低要求时 `yvals_core.h` 直接 `STL1000: expected Clang 22 or newer`
