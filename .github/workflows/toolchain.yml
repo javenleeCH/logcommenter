@@ -58,6 +58,7 @@ jobs:
           else
             SEL=$(echo "$ALL" | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'include':[e for e in d['include'] if e['plat']==sys.argv[1]]}))" "$PLATFORM")
             echo "matrix=$SEL" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     name: toolchain (${{ matrix.os }}, ${{ github.event.inputs.build_type }})
