@@ -124,6 +124,11 @@ jobs:
             # Linux Debug：-g1（行号表）已足够"源码映射 + 步进到源码行"，显著减小体积/耗时
             EXTRA="-DCMAKE_CXX_FLAGS=-g1 -DCMAKE_C_FLAGS=-g1"
           fi
+          # macOS runner 是 arm64：cc1 按主机三元组（arm64-apple-darwin）解析需要
+          # AArch64 目标注册（语法检查只需 TargetInfo，不需要后端 CodeGen，但目标
+          # 必须已注册），否则 "unable to create target for 'arm64-apple-...'".
+          TARGETS="X86"
+          if [ "$RUNNER_OS" = "macOS" ]; then TARGETS="X86;AArch64"; fi
           cmake -G Ninja -S llvm-project/llvm -B llvm-build \
             -DCMAKE_BUILD_TYPE=${{ steps.bt.outputs.cmake_build_type }} \
             $EXTRA \
@@ -131,7 +136,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DLLVM_ENABLE_PROJECTS=clang \
-            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_TARGETS_TO_BUILD="$TARGETS" \
             -DLLVM_ENABLE_RTTI=ON \
             -DLLVM_ENABLE_ASSERTIONS=ON \
             -DBUILD_SHARED_LIBS=OFF \

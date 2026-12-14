@@ -99,6 +99,21 @@ TEST_CASE(engine_sanitize_dep_file_args) {
   EXPECT_EQ_STR(out[1], "x.cpp");
 }
 
+TEST_CASE(engine_sanitize_arch_args) {
+  // -arch <arch>（macOS 的 compile_commands 常见）是驱动专有选项，cc1 模式不认：
+  // 分离值与贴值两种写法都要剥离
+  auto out =
+      sanitizeCompileArgs(mkArgs({"clang++", "-arch", "arm64", "-arch=x86_64",
+                                  "-std=c++17", "a.cpp"}),
+                          "a.cpp", "", "");
+  EXPECT_EQ(out.size(), 3u);
+  EXPECT_FALSE(contains(out, "-arch"));
+  EXPECT_FALSE(contains(out, "arm64"));
+  EXPECT_FALSE(contains(out, "-arch=x86_64"));
+  EXPECT_TRUE(contains(out, "-std=c++17"));
+  EXPECT_TRUE(contains(out, "a.cpp"));
+}
+
 TEST_CASE(engine_sanitize_msvc_args) {
   auto out = sanitizeCompileArgs(
       mkArgs({"C:\\VS\\VC\\Tools\\MSVC\\14.0\\bin\\Hostx64\\x64\\cl.exe",

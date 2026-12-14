@@ -126,6 +126,20 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
   // 或分离值）。PCH 构建路径上 /Fo 派生的输出名会覆盖 PCH 目标，必须剥掉。
   for (size_t i = 0; i < cleaned.size();) {
     const std::string &a = cleaned[i];
+    // -arch <arch> 是驱动专有选项：cc1 模式不认（"unsupported option '-arch'
+    // for target ''"，目标三元组还会因此变成 unknown）。macOS 的 compile_commands
+    // 常带 `-arch arm64`（CMake 按 CMAKE_OSX_ARCHITECTURES 注入）。剥掉后由驱动
+    // 按默认主机三元组处理（arm64 Mac 即 arm64-apple-darwin）。
+    if (a == "-arch") {
+      const long n = (i + 1 < cleaned.size()) ? 2 : 1;
+      cleaned.erase(cleaned.begin() + static_cast<long>(i),
+                    cleaned.begin() + static_cast<long>(i) + n);
+      continue;
+    }
+    if (a.rfind("-arch=", 0) == 0) {
+      cleaned.erase(cleaned.begin() + static_cast<long>(i));
+      continue;
+    }
     if (a == "-MMD" || a == "-MD" || a == "-MG") {
       cleaned.erase(cleaned.begin() + static_cast<long>(i));
       continue;
