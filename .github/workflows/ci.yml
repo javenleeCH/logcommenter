@@ -69,7 +69,7 @@ jobs:
           python3 -m venv /tmp/cov-venv
           /tmp/cov-venv/bin/pip install --quiet gcovr
           /tmp/cov-venv/bin/gcovr --root . --filter src/logengine \
-            --print-summary --fail-under-line 70
+            --print-summary --fail-under-line 85
 
   # VSCode 插件薄壳（TypeScript）：tsc 编译 + 协议层单测（node 内置 runner，秒级）
   plugin:
