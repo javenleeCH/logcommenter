@@ -223,7 +223,11 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
         /*PrecompilePreambleAfterNParses=*/0, TU_Complete,
         /*CacheCodeCompletionResults=*/false,
         /*IncludeBriefCommentsInCodeCompletion=*/false,
-        /*UserFilesAreVolatile=*/false);
+        // 用户文件视为易变（不 mmap）：会话保活 ASTUnit，mmap 会让 Windows 上
+        // 对该文件执行 --write（截断重写）失败（ERROR_USER_MAPPED_FILE）——
+        // 文件 ≥16KB 才会走 mmap，小样例测不出来。CLI 路径不受影响（进程退出
+        // 后才落盘），只有会话 + write 的组合会踩到。
+        /*UserFilesAreVolatile=*/true);
     if (unit && unit->getDiagnostics().hasErrorOccurred()) unit.reset();
     *diagsOut = diags;
     return unit;

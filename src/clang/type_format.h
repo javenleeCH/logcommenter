@@ -26,4 +26,17 @@ struct AstFormat {
 AstFormat formatForQualType(clang::ASTContext &Ctx, clang::QualType type,
                             const std::string &varExpr, int depth = 0);
 
+// 成员级展开（不改头文件、不注入 friend）：不可流式的自定义类型若是有完整
+// 定义的 class/struct（非 union），生成 IIFE 逐个打印 public 非静态数据成员：
+//   [&]{ const auto& _mo = <expr>; std::ostringstream _mos;
+//        _mos << "{a: " << _mo.a << ", b: " << <b 的分类表达式> << "}";
+//        return _mos.str(); }()
+// 成员逐个按 formatForQualType 分类（容器成员展开为内容打印）；不可流式的成员
+// 打印地址（数组打首元素地址，char[N] 可能未终止不按 C 串读），位域取不了地址
+// 则跳过该成员。只取 public：注入点不一定在类作用域内。
+// 无 public 成员、成员超过上限（16）或类型不是 record 时返回 false，由调用方
+// 走地址兜底。成功时 out->streamable=true、out->needsSstream=true。
+bool memberExpansionForQualType(clang::ASTContext &Ctx, clang::QualType type,
+                                const std::string &expr, AstFormat *out);
+
 }  // namespace logc

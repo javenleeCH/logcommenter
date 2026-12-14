@@ -40,6 +40,7 @@ class McpClient:
             stderr=subprocess.PIPE, text=True, encoding="utf-8",
             env=dict(os.environ, LOGC_DISABLE_PCH="1", LOGC_TIMING="1"))
         self.stderr_lines = []
+        self.notifications = []  # 无 id 的服务端通知（进度等）
         self._t = threading.Thread(target=self._drain_stderr, daemon=True)
         self._t.start()
         self._id = 0
@@ -64,6 +65,9 @@ class McpClient:
             if not line:
                 fail("server closed stdout while waiting for %s" % method)
             resp = json.loads(line)
+            if "id" not in resp:
+                self.notifications.append(resp)
+                continue
             if resp.get("id") == rid:
                 return resp
 
@@ -73,8 +77,11 @@ class McpClient:
             msg["params"] = params
         self.send(msg)
 
-    def call_tool(self, name, arguments):
-        return self.request("tools/call", {"name": name, "arguments": arguments})
+    def call_tool(self, name, arguments, meta=None):
+        params = {"name": name, "arguments": arguments}
+        if meta is not None:
+            params["_meta"] = meta
+        return self.request("tools/call", params)
 
     def tool_json(self, resp):
         if "error" in resp:
@@ -174,11 +181,15 @@ def main():
         "inject", {"file": src, "compile_commands": cc,
                    "vars": ["total", "cfg", "name"]}))
     e3 = edits_of(d3)
-    if len(e3) != 3:
-        fail("vars[] expected 3 edits, got %d: %s" % (len(e3), e3))
+    # cfg（无 operator<<、有 public 成员）走成员级展开，会多一条 <sstream> include
+    # edit——只数观测 edit。
+    obs3 = [e for e in e3 if "[obs] " in e["text"]]
+    if len(obs3) != 3:
+        fail("vars[] expected 3 observation edits, got %d: %s" % (len(obs3), e3))
     texts = " ".join(e["text"] for e in e3)
-    if "total=" not in texts or "(ptr)" not in texts:
-        fail("vars[] edits missing targets: %s" % texts)
+    for v in ("total", "cfg", "name"):
+        if "[obs] %s=" % v not in texts:
+            fail("vars[] edits missing target %s: %s" % (v, texts))
     c.wait_totals(3)
     after = passes()
     if after - before != 1:
@@ -193,8 +204,14 @@ def main():
         "inject", {"file": src, "compile_commands": cc,
                    "positions": [p_total, p_cfg]}))
     e4 = edits_of(d4)
-    if len(e4) != 2:
-        fail("positions[] expected 2 edits, got %d: %s" % (len(e4), e4))
+    # cfg 走成员级展开会多一条 <sstream> include edit——只数观测 edit。
+    obs4 = [e for e in e4 if "[obs] " in e["text"]]
+    if len(obs4) != 2:
+        fail("positions[] expected 2 observation edits, got %d: %s" %
+             (len(obs4), e4))
+    t4 = " ".join(e["text"] for e in obs4)
+    if "[obs] total=" not in t4 or "[obs] cfg=" not in t4:
+        fail("positions[] edits missing targets: %s" % t4)
     print("P4 multi-positions OK")
 
     # P5 comment
@@ -245,6 +262,65 @@ def main():
         print("P6 write/idempotent/strip-restore OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    # P8 大文件（≥16KB，clang 走 mmap）+ 缓存 AST 的 write 回归：会话保活
+    #     ASTUnit，mmap 会让 Windows 上截断重写失败（ERROR_USER_MAPPED_FILE），
+    #     小样例（<16KB，不走 mmap）测不出来。UserFilesAreVolatile 修复后必须可写。
+    big = tempfile.mkdtemp(prefix="logc_mcp_big_")
+    try:
+        big_src = os.path.join(big, "big_sample.cpp")
+        with open(big_src, "w", encoding="utf-8", newline="") as f:
+            f.write(open(src, encoding="utf-8").read())
+            f.write(("// " + "x" * 100 + "\n") * 200)  # 垫到 > 16KB
+        if os.path.getsize(big_src) < 17 * 1024:
+            fail("big sample too small to exercise mmap: %d" % os.path.getsize(big_src))
+        big_orig = open(big_src, "rb").read()
+        big_entry = dict(next(e for e in json.load(open(cc, encoding="utf-8"))
+                              if e["file"].replace("\\", "/").endswith("sample.cpp")))
+        big_entry["file"] = big_src.replace("\\", "/")
+        big_entry["command"] = big_entry["command"].replace(
+            src, big_src).replace(src.replace("\\", "/"), big_src.replace("\\", "/"))
+        big_cc = os.path.join(big, "compile_commands.json")
+        json.dump([big_entry], open(big_cc, "w", encoding="utf-8"))
+        # 第一次冷解析（缓存 AST），第二次命中缓存并 write —— 缺陷路径
+        c.tool_json(c.call_tool("inject", {"file": big_src,
+                                           "compile_commands": big_cc,
+                                           "var": "total"}))
+        bw = c.tool_json(c.call_tool("inject", {"file": big_src,
+                                                "compile_commands": big_cc,
+                                                "var": "total", "write": True}))
+        if not edits_of(bw):
+            fail("big-file write inject produced no edits")
+        if open(big_src, "rb").read() == big_orig:
+            fail("big-file write=true did not modify the file (mmap truncate?)")
+        c.tool_json(c.call_tool("strip", {"file": big_src,
+                                          "compile_commands": big_cc,
+                                          "write": True}))
+        if open(big_src, "rb").read() != big_orig:
+            fail("big-file strip did not restore original bytes")
+        print("P8 big-file cached-AST write OK")
+    finally:
+        shutil.rmtree(big, ignore_errors=True)
+
+    # P9 进度通知：params._meta.progressToken 给了 token 时，执行期间发
+    #     notifications/progress（立即一条，之后每秒一条）；没给则一条都不发
+    c.notifications.clear()
+    c.tool_json(c.call_tool("inject", {"file": src, "compile_commands": cc,
+                                       "var": "total"}))
+    if any(n.get("method") == "notifications/progress"
+           for n in c.notifications):
+        fail("progress notification without progressToken")
+    c.notifications.clear()
+    c.tool_json(c.call_tool("inject", {"file": src, "compile_commands": cc,
+                                       "var": "total"},
+                            meta={"progressToken": "p9"}))
+    prog = [n for n in c.notifications
+            if n.get("method") == "notifications/progress"]
+    if not prog:
+        fail("no progress notification with progressToken")
+    if any(n.get("params", {}).get("progressToken") != "p9" for n in prog):
+        fail("progress token mismatch: %s" % prog)
+    print("P9 progress notifications OK (%d)" % len(prog))
 
     # P7 错误协议
     r = c.call_tool("inject", {"compile_commands": cc})

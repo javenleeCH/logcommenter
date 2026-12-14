@@ -92,6 +92,10 @@ struct EnginePrep {
   PchPaths pcp;
   bool usePch = false;
   std::string tmpDb;
+  // "重 TU" 启发式（仅 CLI 终端提示用）：直接 include 数 / 源文件字节数。
+  int directIncludes = 0;
+  std::size_t fileBytes = 0;
+  bool heavy = false;
   std::unique_ptr<clang::tooling::CompilationDatabase> db;
   ~EnginePrep() {
     if (!tmpDb.empty()) std::remove(tmpDb.c_str());

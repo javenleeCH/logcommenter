@@ -1,5 +1,10 @@
 #include "type_format.h"
 
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Type.h"
@@ -226,7 +231,54 @@ AstFormat formatForQualType(ASTContext &Ctx, QualType type,
         return containerFormat(Ctx, RD, varExpr, depth);
     }
   }
-  return f;  // 其他类型：调用方走 operator<< 实查 / friend / 地址兜底
+  return f;  // 其他类型：调用方走 operator<< 实查 / friend / 成员展开 / 地址兜底
+}
+
+bool memberExpansionForQualType(ASTContext &Ctx, QualType type,
+                                const std::string &expr, AstFormat *out) {
+  type = type.getNonReferenceType().getUnqualifiedType();
+  if (type.isNull() || !out) return false;
+  const auto *RT = type->getAs<RecordType>();
+  if (!RT) return false;
+  const RecordDecl *RD = RT->getDecl()->getDefinition();
+  if (!RD || RD->isUnion() || RD->isDependentType()) return false;
+  constexpr size_t kMaxMembers = 16;
+  std::vector<std::pair<std::string, std::string>>
+      pieces;  // (成员名, 打印表达式)
+  for (const FieldDecl *FD : RD->fields()) {
+    if (FD->getAccess() != AS_public) continue;  // 注入点不一定在类作用域内
+    if (FD->isAnonymousStructOrUnion() || !FD->getIdentifier()) continue;
+    const QualType ft = FD->getType();
+    if (ft->isDependentType() || ft->isIncompleteType()) continue;
+    if (ft.isVolatileQualified()) continue;  // 取地址会丢 volatile（非法）
+    const std::string name = FD->getNameAsString();
+    const std::string access = "_mo." + name;
+    AstFormat mf = formatForQualType(Ctx, ft, access, /*depth=*/0);
+    std::string e;
+    if (mf.streamable) {
+      e = mf.expr;
+    } else if (FD->isBitField()) {
+      continue;  // 位域取不了地址
+    } else if (ft->isArrayType()) {
+      e = "(const void*)" + access;  // 数组：首元素地址
+    } else {
+      e = "(const void*)&" + access;
+    }
+    pieces.emplace_back(name, e);
+    if (pieces.size() > kMaxMembers) return false;  // 太多成员：回退地址
+  }
+  if (pieces.empty()) return false;
+  std::string body;
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    body += (i ? " << \", " : "_mos << \"{");
+    body += pieces[i].first + ": \" << " + pieces[i].second;
+  }
+  body += " << \"}\";";
+  out->streamable = true;
+  out->needsSstream = true;
+  out->expr = "[&]{ const auto& _mo = " + expr + "; std::ostringstream _mos; " +
+              body + " return _mos.str(); }()";
+  return true;
 }
 
 }  // namespace logc

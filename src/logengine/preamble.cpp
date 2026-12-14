@@ -23,11 +23,14 @@ std::string extractPreamble(const std::string &text) {
   }
   bool inBlock = false;  // 处于跨行块注释内
   bool sawInclude = false;
+  // out 中最后一条指令/注释行之后的位置：末尾的纯代码占位行（见函数末尾）截掉。
+  size_t lastSignificant = 0;
   while (i < n) {
     size_t e = text.find('\n', i);
     size_t end = (e == std::string::npos) ? n : e;
     std::string line = text.substr(i, end - i);
     if (!line.empty() && line.back() == '\r') line.pop_back();  // CRLF → LF
+    bool significant = false;  // 本行是否含指令/注释（决定截断点）
     if (inBlock) {
       // 注释体行：原样保留；行内闭合时只保留到 "*/"（其后是代码）。
       size_t close = line.find("*/");
@@ -39,12 +42,14 @@ std::string extractPreamble(const std::string &text) {
         out += line;
         out += '\n';
       }
+      significant = true;
     } else {
       std::string t = ltrim(line);
       if (t.empty() || t[0] == '#' || t.rfind("//", 0) == 0) {
         // 空行 / 预处理指令 / 行注释：整行保留。
         out += line;
         out += '\n';
+        significant = !t.empty();
         if (t.rfind("#include", 0) == 0) sawInclude = true;
         // 指令行也可能开启跨行块注释（如 `#include <a> /* ...`）。
         // 字符串/字符字面量内的标记不算（字符串感知扫描）。
@@ -109,14 +114,38 @@ std::string extractPreamble(const std::string &text) {
         }
         out += emit;
         out += '\n';
+        significant = !emit.empty();
         inBlock = block;
       }
     }
+    if (significant) lastSignificant = out.size();
     if (e == std::string::npos) break;
     i = e + 1;
   }
   if (!sawInclude) return "";  // 无 #include 的 preamble 对 PCH 无收益
+  // 末尾的纯代码区（置空占位行）对预处理状态没有任何影响：截掉它们，正文里
+  // 加/删代码行（注入观测日志）就不会改变 preamble 文本，PCH 哈希稳定，编辑后
+  // 的第一次重解析即可命中已有 PCH（否则每次编辑都换键重建）。文件末尾仍在跨行
+  // 块注释内时保持原样（注释结构未闭合）。
+  if (!inBlock) out.resize(lastSignificant);
   return out;
+}
+
+int countDirectIncludes(const std::string &text) {
+  int n = 0;
+  const size_t len = text.size();
+  size_t i = 0;
+  while (i < len) {
+    size_t e = text.find('\n', i);
+    const size_t end = (e == std::string::npos) ? len : e;
+    size_t b = i;
+    while (b < end && (text[b] == ' ' || text[b] == '\t' || text[b] == '\r'))
+      ++b;
+    if (end - b >= 8 && text.compare(b, 8, "#include") == 0) ++n;
+    if (e == std::string::npos) break;
+    i = e + 1;
+  }
+  return n;
 }
 
 }  // namespace logc

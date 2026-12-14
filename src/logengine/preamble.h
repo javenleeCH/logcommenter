@@ -15,4 +15,8 @@ namespace logc {
 
 std::string extractPreamble(const std::string &sourceText);
 
+// 直接 #include 行数（行首去空白后以 "#include" 开头；注释/字符串里的不算）。
+// "重 TU" 启发式用：直接 include 多或源文件大的 TU 冷解析通常以秒计。
+int countDirectIncludes(const std::string &sourceText);
+
 }  // namespace logc

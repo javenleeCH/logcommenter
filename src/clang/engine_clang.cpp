@@ -23,8 +23,9 @@
 
 #ifdef _WIN32
 #include <process.h>  // _getpid
+#include <io.h>       // _isatty
 #else
-#include <unistd.h>  // getpid
+#include <unistd.h>  // getpid, isatty
 #endif
 
 #include "../logengine/preamble.h"
@@ -49,6 +50,15 @@ std::string readAllBytes(const std::string &path) {
   f.seekg(0);
   f.read(&out[0], len);
   return f ? out : std::string();
+}
+
+// stderr 是否是终端：重 TU 提示只在交互式终端打印（见 runClangEngine）。
+bool stderrIsTty() {
+#ifdef _WIN32
+  return _isatty(_fileno(stderr)) != 0;
+#else
+  return isatty(fileno(stderr)) != 0;
+#endif
 }
 
 // 把单条条目写为临时 compile_commands.json，避免 loadFromFile 全量解析 1GB。
@@ -410,6 +420,13 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
       }
     }
   }
+  // "重 TU" 启发式：直接 include ≥ 50 或源文件 ≥ 1 MiB → 冷解析通常以秒计。
+  {
+    const std::string data = readAllBytes(args.file);
+    prep->fileBytes = data.size();
+    prep->directIncludes = countDirectIncludes(data);
+    prep->heavy = prep->directIncludes >= 50 || prep->fileBytes >= (1u << 20);
+  }
   if (g_timer) g_timer->mark("pch-decide");
   prep->tmpDb = writeSingleEntryDb(entry);
   if (prep->tmpDb.empty()) {
@@ -447,6 +464,16 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
   if (!prepareEngine(idx, args, compileJson, exePath, &prep, err, warn)) {
     g_timer = nullptr;
     return false;
+  }
+  // 重 TU 提示：仅当 stderr 是终端时打印——插件与脚本会把成功路径上的 stderr
+  // 当作降级警告弹给用户，不该每次都多一条。已有 PCH 时不必提示。
+  if (prep.found && prep.heavy && !prep.usePch && stderrIsTty()) {
+    std::fprintf(
+        stderr,
+        "note: heavy translation unit (%d direct includes, %zu KB); the "
+        "first parse can take several seconds - later runs hit the PCH "
+        "cache (%s.logc-pch), or use --mcp to keep the AST warm\n",
+        prep.directIncludes, prep.fileBytes / 1024, compileJson.c_str());
   }
   if (!prep.found) {
     bool ok = fallbackMulti(args, edits, err);

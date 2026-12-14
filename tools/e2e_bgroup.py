@@ -7,7 +7,7 @@
      观测 [obs] g= 流式；friend 文本含 "friend" 与 "operator<<"
   C. apply 后副本必须能再次编译（clang++ -fsyntax-only）
   D. 幂等：对已注入副本再跑 --var g --friend → 无任何新 edit
-  E. --inject --var g（无 --friend）→ (ptr) 地址兜底
+  E. --inject --var g（无 --friend）→ 不注入 friend，public 成员级展开
   G. 头文件噪声韧性（noise_sample.cpp + noise_helper.h）：--var 命中函数指针
      typedef 原型形参（无 FunctionDecl 父）曾崩溃；头文件同名局部与主文件
      行号撞号曾输出错位 edit——须只产出主文件目标变量 1 条 edit
@@ -25,6 +25,8 @@
   P. 表达式级观测（expr_sample.cpp，position 模式）：成员访问 / 下标 / 解引用；
      纯左值约束（拒绝自增等不纯表达式）、最内层优先、变量 token 走变量路径；
      apply 后可编译、幂等、strip 字节级还原
+  Q. 成员级展开（member_sample.cpp）：无 operator<< 的 struct 逐个打印 public
+     成员（不改头文件）；无 public 成员的 class 仍走地址兜底；可编译/幂等/strip
 
 """
 import glob
@@ -201,19 +203,24 @@ def main():
     if n != 0:
         fail("friend/idempotency broken: %s" % json.dumps(d2))
 
-    # E) 无 --friend → (ptr) 地址兜底
+    # E) 无 --friend → 不注入 friend，public 成员级展开（Gadget 只有 public 的
+    #    level）；地址兜底由 Q 组的无 public 成员 class 覆盖
     d = run(exe, ["--inject", "--file", src, "--var", "g",
                   "--compile-commands", cc_path])
-    if isinstance(d, list) or "(ptr)" not in json.dumps(d):
-        fail("expected ptr fallback without --friend: %s" % json.dumps(d))
+    t = json.dumps(d)
+    et = json.dumps(d.get("edits", [])) if isinstance(d, dict) else t
+    if isinstance(d, list) or "friend" in et or "_mo.level" not in et:
+        fail("expected member expansion without --friend: %s" % t)
 
-    # F) 模板类 + --friend → 跳过注入，仍 (ptr)
+    # F) 模板类 + --friend → 跳过 friend 注入（单文件），public 成员级展开
     d = run(exe, ["--inject", "--file", src, "--var", "bx", "--friend",
                   "--compile-commands", cc_path])
+    t = json.dumps(d)
+    et = json.dumps(d.get("edits", [])) if isinstance(d, dict) else t
     if isinstance(d, list):
-        fail("template class must skip friend (single-file): %s" % json.dumps(d))
-    if "(ptr)" not in json.dumps(d):
-        fail("template class should fall back to ptr: %s" % json.dumps(d))
+        fail("template class must skip friend (single-file): %s" % t)
+    if "friend" in et or "_mo.v" not in et:
+        fail("template class should expand public members: %s" % t)
 
     # G) 头文件噪声韧性：--var 命中 typedef 原型形参（曾崩溃）+ 头文件同名
     #    局部行号撞号（曾误过位置过滤输出错位行号）时，必须只产出主文件
@@ -610,11 +617,20 @@ def main():
     expect_one(expr_edits(expr_pos("o.inner.value", len("o.inner."))),
                "\n  std::cout << \"[obs] o.inner.value=\" << o.inner.value << "
                "std::endl;", "member value")
-    # 成员名 inner → 最内层 o.inner（Inner 不可流式 → 地址兜底 + 类型名）
-    expect_one(expr_edits(expr_pos("o.inner.value", len("o."))),
-               "\n  std::cout << \"[obs] o.inner (ptr)=\" << "
-               "(const void*)&(o.inner) << \" type=Inner\" << std::endl;",
-               "member inner")
+    # 成员名 inner → 最内层 o.inner（Inner 无 operator<< → 成员级展开 IIFE +
+    # <sstream> include edit，不再是地址兜底）
+    e = expr_edits(expr_pos("o.inner.value", len("o.")))
+    obs = [x for x in e if "[obs] o.inner=" in x["text"]]
+    if len(obs) != 1 or obs[0]["text"] != (
+            "\n  std::cout << \"[obs] o.inner=\" << [&]{ const auto& _mo = "
+            "o.inner; std::ostringstream _mos; _mos << \"{value: \" << "
+            "_mo.value << \", name: \" << _mo.name << \"}\"; return "
+            "_mos.str(); }() << std::endl;"):
+        fail("expr member inner: expected member expansion, got %s" %
+             json.dumps(e))
+    if not any("#include <sstream>" in x["text"] for x in e):
+        fail("member expansion missing <sstream> include edit: %s" %
+             json.dumps(e))
     # 数组成员 arr → int[3] 不可流式 → 地址兜底
     expect_one(expr_edits(expr_pos("o.arr[i]", len("o."))),
                "\n  std::cout << \"[obs] o.arr (ptr)=\" << "
@@ -685,6 +701,57 @@ def main():
         fail("expr strip did not restore bytes")
     os.remove(eapplied)
     clean(cc_e, cc_ea)
+
+    # Q) 成员级展开（不改头文件）：无 operator<< 的 struct 逐个打印 public 成员
+    #    （容器成员展开为内容打印、数组打地址、位域直接读）；无 public 成员的
+    #    class 仍走地址兜底。apply 后可编译、幂等、strip 字节级还原。
+    msrc = os.path.join(e2e_dir, "member_sample.cpp")
+    cc_q = os.path.join(e2e_dir, "cc_member.json")
+    with open(cc_q, "w", encoding="utf-8") as f:
+        json.dump([{"file": msrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, msrc)}], f)
+    d = run(exe, ["--inject", "--file", msrc, "--var", "pt",
+                  "--compile-commands", cc_q])
+    t = json.dumps(d)
+    for frag in ("[obs] pt=", "_mo.x", "_mo.y", "_mo.tag", "_mo.path",
+                 "(const void*)_mo.arr", "_mo.bits", "#include <sstream>"):
+        if frag not in t:
+            fail("member expansion missing %r: %s" % (frag, t))
+    if "(ptr)" in t:
+        fail("member expansion fell back to address: %s" % t)
+    d = run(exe, ["--inject", "--file", msrc, "--var", "h",
+                  "--compile-commands", cc_q])
+    if "[obs] h (ptr)=" not in json.dumps(d):
+        fail("class without public members should fall back to address: %s" %
+             json.dumps(d))
+    mapplied = os.path.join(e2e_dir, "member_applied.cpp")
+    shutil.copyfile(msrc, mapplied)
+    cc_qa = os.path.join(e2e_dir, "cc_member_applied.json")
+    with open(cc_qa, "w", encoding="utf-8") as f:
+        json.dump([{"file": mapplied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, mapplied)}], f)
+    d = run(exe, ["--inject", "--file", mapplied, "--var", "pt",
+                  "--compile-commands", cc_qa])
+    content = apply_edits(mapplied, d["edits"])
+    with open(mapplied, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
+                        mapplied], capture_output=True, text=True,
+                       encoding="utf-8")
+    if r.returncode != 0:
+        fail("member expansion applied copy does not compile:\n%s\n%s" %
+             (r.stdout, r.stderr))
+    d = run(exe, ["--inject", "--file", mapplied, "--var", "pt",
+                  "--compile-commands", cc_qa])
+    if d["edits"]:
+        fail("member expansion not idempotent: %s" % json.dumps(d))
+    run(exe, ["--strip", "--file", mapplied, "--write"])
+    if open(mapplied, "rb").read() != open(msrc, "rb").read():
+        fail("member strip did not restore bytes")
+    os.remove(mapplied)
+    clean(cc_q, cc_qa)
 
     clean(hdr_e2e, applied, cc_path, applied_cc)
     print("E2E B-group (lookup/friend/multi-file/idempotent/fallback) OK")

@@ -6,7 +6,8 @@
 using namespace logc;
 
 TEST_CASE(preamble_directives_and_code_blanked) {
-  // 指令层模型：代码行置空占位（行号一致），中后部 include 保留
+  // 指令层模型：代码行置空占位（行号一致），中后部 include 保留；最后一条指令
+  // 之后的纯代码占位行截掉（正文增删代码行不改变 preamble）
   std::string src =
       "#define A 1\n"           // 1 指令
       "#include <vector>\n"     // 2 指令
@@ -15,13 +16,34 @@ TEST_CASE(preamble_directives_and_code_blanked) {
       "#include <string>\n"     // 5 指令（前缀模型会丢，指令层模型保留）
       "int main() { return x; }\n";
   auto p = extractPreamble(src);
-  EXPECT_EQ_STR(p, "#define A 1\n#include <vector>\n\n\n#include <string>\n\n");
+  EXPECT_EQ_STR(p, "#define A 1\n#include <vector>\n\n\n#include <string>\n");
+}
+
+TEST_CASE(preamble_trailing_code_lines_truncated) {
+  // 末尾纯代码行截掉：正文里注入一行观测日志不改变 preamble（PCH 哈希稳定）
+  std::string src = "#include <a>\nint f() {\n  int x = 1;\n  return x;\n}\n";
+  EXPECT_EQ_STR(extractPreamble(src), "#include <a>\n");
+  std::string injected =
+      "#include <a>\nint f() {\n  int x = 1;\n"
+      "  std::cout << \"[obs] x=\" << x << std::endl;\n  return x;\n}\n";
+  EXPECT_EQ_STR(extractPreamble(injected), extractPreamble(src));
+  // 末尾是注释/块注释时截断点跟着走
+  EXPECT_EQ_STR(extractPreamble("#include <a>\nint x;\n// tail note\nint y;\n"),
+                "#include <a>\n\n// tail note\n");
 }
 
 TEST_CASE(preamble_no_include_returns_empty) {
   EXPECT_EQ_STR(extractPreamble("int main(){return 0;}\n"), "");
   EXPECT_EQ_STR(extractPreamble("#define A 1\n#define B 2\n"), "");
   EXPECT_EQ_STR(extractPreamble(""), "");
+}
+
+TEST_CASE(preamble_count_direct_includes) {
+  EXPECT_EQ(countDirectIncludes("#include <a>\n  #include \"b\"\nint x;\n"), 2);
+  EXPECT_EQ(countDirectIncludes("// #include <a>\nint x;\n"), 0);
+  EXPECT_EQ(countDirectIncludes("int x = 1; #include <a>\n"), 0);
+  EXPECT_EQ(countDirectIncludes(""), 0);
+  EXPECT_EQ(countDirectIncludes("#include <a>\r\n#include <b>"), 2);
 }
 
 TEST_CASE(preamble_comments_and_blank_kept) {
@@ -52,7 +74,7 @@ TEST_CASE(preamble_comment_close_line_trims_code) {
 TEST_CASE(preamble_bom_preserved_and_crlf_normalized) {
   std::string src = "\xEF\xBB\xBF#include <a>\r\nint x;\r\n";
   auto p = extractPreamble(src);
-  EXPECT_EQ_STR(p, "\xEF\xBB\xBF#include <a>\n\n");
+  EXPECT_EQ_STR(p, "\xEF\xBB\xBF#include <a>\n");
 }
 
 TEST_CASE(preamble_string_literal_with_comment_marker) {
@@ -81,6 +103,5 @@ TEST_CASE(preamble_vkdemo_shape) {
                    "#include <glm/glm.hpp>\n"
                    "\n"
                    "#include <iostream>\n"
-                   "#include <vector>\n"
-                   "\n");
+                   "#include <vector>\n");
 }

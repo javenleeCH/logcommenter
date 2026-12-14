@@ -1,8 +1,11 @@
 #include "mcp_server.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../logengine/args.h"
@@ -320,7 +323,44 @@ int runMcpServer(const std::string &exePath) {
       JsonValue emptyArgs = JsonValue::object();
       const JsonValue &aj = (args && args->isObject()) ? *args : emptyArgs;
       std::string paramErr;
+      // 进度通知（可选）：客户端在 params._meta.progressToken 给了 token 时，
+      // 引擎执行期间发 notifications/progress（立即一条，之后每秒一条；重 TU
+      // 冷解析可达数秒，客户端据此显示"仍在解析"）。服务端单线程：ticker 只在
+      // dispatchTool 期间写 stdout，join 之后才发结果，不存在并发写。
+      const JsonValue *meta = p.find("_meta");
+      const JsonValue *ptok =
+          (meta && meta->isObject()) ? meta->find("progressToken") : nullptr;
+      std::atomic<bool> stop{false};
+      std::thread ticker;
+      if (ptok && (ptok->isString() || ptok->isNumber())) {
+        const JsonValue token = *ptok;
+        ticker = std::thread([&stop, token]() {
+          const auto t0 = std::chrono::steady_clock::now();
+          for (;;) {
+            const double sec = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+            JsonValue pp = JsonValue::object();
+            pp.set("progressToken", token);
+            pp.set("progress", JsonValue::of(sec));
+            pp.set("total", JsonValue::of(0.0));
+            pp.set("message", JsonValue::of("parsing (elapsed seconds)"));
+            JsonValue n = JsonValue::object();
+            n.set("jsonrpc", JsonValue::of("2.0"));
+            n.set("method", JsonValue::of("notifications/progress"));
+            n.set("params", std::move(pp));
+            sendMsg(n);
+            for (int i = 0; i < 100 && !stop.load(); ++i)
+              std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (stop.load()) break;
+          }
+        });
+      }
       ToolOut o = dispatchTool(name->str, aj, exePath, session, &paramErr);
+      if (ticker.joinable()) {
+        stop.store(true);
+        ticker.join();
+      }
       if (!paramErr.empty()) {
         sendError(id, -32602, paramErr);
         continue;

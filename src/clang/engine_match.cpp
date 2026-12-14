@@ -527,6 +527,10 @@ class Observer : public MatchFinder::MatchCallback {
         }
       }
     }
+    // 成员级展开（不改头文件、不注入 friend）：仍不可流式且为有完整定义的
+    // class/struct 时，生成 IIFE 逐个打印 public 成员（见 type_format）。
+    if (!fmt.streamable)
+      memberExpansionForQualType(*res.Context, VD->getType(), var, &fmt);
     std::string line;
     std::string marker;  // 已注入幂等标记（见 alreadyObserved）
     if (!args_.tmpl.empty()) {
@@ -730,6 +734,8 @@ class Observer : public MatchFinder::MatchCallback {
       fmt.expr = expr;
       fmt.needsSstream = false;
     }
+    // 成员级展开（不改头文件）：custom 类型逐个打印 public 成员
+    if (!fmt.streamable) memberExpansionForQualType(Ctx, qt, expr, &fmt);
     if (!fmt.streamable) {
       // 位域取不了地址（&obj.bits 非法）→ 放弃该目标
       const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());

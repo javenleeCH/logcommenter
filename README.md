@@ -70,7 +70,7 @@ TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符
 
 - **基本类型**（`int/float/double/bool/char*/std::string/指针` 等）：直接 `<<` 打印值。类型判定走 AST（`QualType`），不是字符串猜测：函数指针打印目标地址而非 bool、`char16_t` 按码元打印、scoped enum 按底层类型 cast。
 - **STL 容器**（`vector/deque/list/set/map/unordered_*` 等）：生成内容打印表达式（range-for 拼接 `[a, b, c]`，map 打印 `key: value`），嵌套容器展开两层；首次注入自动补 `#include <sstream>`。
-- **对象 / 复杂类型**（不可直接 `<<`）：自动兜底打印地址 `(const void*)&var` + 类型名，保证有观测输出。
+- **对象 / 复杂类型**（不可直接 `<<`）：优先做**成员级展开**——生成 IIFE 逐个打印 public 数据成员（`{a: 1, b: [2, 3]}`；容器成员展开为内容打印，数组打首元素地址，位域直接读），不改头文件、不注入 friend；无 public 成员或成员超过 16 个时兜底打印地址 `(const void*)&var` + 类型名，保证有观测输出。显式传 `--friend` 时仍在类内注入 friend 声明并打印全部成员（含私有）。
 - **`--position` 命中声明处或引用处**：光标落在变量名 token 上即可，不必输入名字——VSCode 右键"加观测日志"的核心场景。
 - **表达式级观测**（`--position` 落在 `obj.field` / `p->field` / `arr[i]` / `*p` 上）：在表达式所在的最内层简单语句之后插入观测行，打印表达式源码文本（类型感知与上面一致，容器成员同样生成内容打印）。只观测可安全重复求值的纯左值（无调用、赋值、自增自减、重载运算符）；位置落在变量 token 上仍走变量路径（解析到声明处）；同一位置多个候选取最内层；不做 friend 注入，不可流式时地址兜底。
 - **插入位置与幂等**：观测语句插在声明语句（含 `;`）之后并做行尾收敛——行尾注释/空白留在原声明行（`--strip` 字节级还原）；`for/if/switch` 头部声明的观测插到循环/分支体开头；同一变量重复注入自动跳过，不叠加。
@@ -132,7 +132,9 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
   `tools/call` / `ping`；stdout 只承载协议消息，日志/计时走 stderr。三个 tool：
   `inject` / `comment` / `strip`，参数镜像 CLI（`file`、`compile_commands`、`marker`、
   `template`、`friend`、`write`…；`compile_commands` 可省略，同 CLI 自动探测），
-  返回同一种 1-based TextEdit JSON。
+  返回同一种 1-based TextEdit JSON。`tools/call` 带 `params._meta.progressToken` 时，
+  执行期间立即发一条、之后每秒发一条 `notifications/progress`（重 TU 冷解析可达
+  数秒）；未给 token 则一条都不发。
 - **多目标单趟**：`inject` 支持 `vars: ["a","b",…]` 与 `positions: ["10:8",…]`
   （positions 优先），一次引擎执行产出全部 edit——CLI 形态每个变量要起一次进程。
 - **AST 缓存（LRU）**：键 = 文件绝对路径 + 清洗后编译参数哈希 + 主文件 mtime/size，
@@ -256,4 +258,4 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 - **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志"/"移除观测日志"（文件/目录）→ 引擎调用 → `applyEdit`；**MCP 常驻优先**（`logcommenter.useMcp` 默认开，AST 缓存加速重复观测，旧版 CLI/失败自动回退短生命周期 CLI）；`logcommenter.template` 配置自定义观测模板；CLI 缺失时自动从 release 下载。
 - **私有成员观测**：`--friend` 已实现：类内注入 `friend operator<<` 声明，非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`）。局限：定义只写在当前主文件，其他 TU 只见到类内声明；跨 TU 使用该 `operator<<` 需把当前 TU 一起链接，否则缺定义。
-- **容器/成员级语义观测**：已实现 STL 容器内容打印（AST 类型分类，`src/clang/type_format.*`）；friend 注入的成员打印同样走 AST 分类。剩余方向：自定义类型的成员级展开（当前无 `operator<<` 的对象回退地址）、容器元素的 `operator<<` 实查（当前元素只做 AST 分类）。
+- **容器/成员级语义观测**：已实现 STL 容器内容打印与自定义类型的成员级展开（AST 类型分类，`src/clang/type_format.*`；展开只取 public 成员，私有成员需 `--friend`）；friend 注入的成员打印同样走 AST 分类。剩余方向：容器元素的 `operator<<` 实查（当前元素只做 AST 分类）、成员展开的递归（嵌套自定义类型当前打地址）。

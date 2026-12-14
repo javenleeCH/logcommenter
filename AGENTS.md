@@ -146,8 +146,13 @@
   （`src/clang/engine_match.cpp`，插入点后至多两行内匹配该变量的 `[obs]` 标记）
   跳过已注入语句；回环幂等由 `tools/e2e_apply_check.py` 与 `tools/e2e_bgroup.py`
   的 E2E 覆盖（应用 edit 后重新注入不产生新 edit）。
-- 对象观测优先级：有 `operator<<` 直接流式；用户可改类走 friend 注入（需用户显式确认，
-  改头文件有副作用）；第三方/系统类型回退地址打印。
+- 对象观测优先级：有 `operator<<` 直接流式；显式 `--friend` 时用户可改类走 friend 注入
+  （需用户确认，改头文件有副作用）；否则**成员级展开**——不可流式的 class/struct
+  （`type_format::memberExpansionForQualType`）生成 IIFE 逐个打印 public 非静态数据成员，
+  不改头文件；无 public 成员 / 超过 16 个成员 / 非 record 才回退地址打印。
+  成员逐个走 `formatForQualType`（容器成员展开）；数组成员打首元素地址（char[N] 可能
+  未终止，不按 C 串读）、位域直接读、取不了地址的位域与 volatile 成员跳过。回归：
+  e2e_bgroup Q 组（E/F 场景随之改为"不注入 friend + 展开 public 成员"）。
 - 表达式级观测（position 模式）：`--position` 落在 `obj.field` / `p->field` / `arr[i]` /
   `*p` 上时观测该表达式（`engine_match.cpp` 的 `handleExpr`/`emitExpr`）。只接受可安全
   重复求值的纯左值（成员访问 / 内建下标 / 解引用，无调用、赋值、自增自减、重载运算符）；
@@ -230,7 +235,10 @@
   自调（`--logc-internal-pch` 隐藏旗标）构建，之后命中 `<db>.logc-pch/<hash>/`
   的 `preamble.hpp.pch`；哈希 = clang 版本 + resource-dir + 编译参数原文 +
   指令层 preamble（`src/logengine/preamble.{h,cpp}`：保留全部指令/注释行、
-  代码行置空保行号——指令层决定预处理状态，与全量解析等价）。装载走
+  代码行置空保行号——指令层决定预处理状态，与全量解析等价）。**末尾的纯代码占位行
+  截掉**（最后一条指令/注释之后）：否则正文里每注入一行观测，preamble 就多一个空行、
+  哈希变、PCH 换键重建，编辑后的第一次重解析退回冷解析（实测 3.3s vs 命中 1.4s）。
+  装载走
   `-Xclang -include-pch`（cl/gcc 驱动模式通用）。四个坑：
   1. 进程内 ToolInvocation **不走**驱动的 job 派生：/Fp、-o、-x c++-header
      全被忽略（ProgramAction 停在编译语义、输出名被派生成 obj 名）——
@@ -262,6 +270,15 @@
      hasErrorOccurred 照常工作。
   3. engine_session.cpp 引 windows.h（RSS 估算用 psapi）必须先定义 NOMINMAX——
      min/max 宏会破坏 LLVM 头（numeric_limits::max() 编译错误 C2589）。
+  4. **会话的 ASTUnit 必须 `UserFilesAreVolatile=true`**：保活的 ASTUnit 会把主文件
+     mmap 住，Windows 上对该文件 `write`（截断重写）直接失败（ERROR_USER_MAPPED_FILE，
+     "cannot open for write"）——clang 只对 ≥16KB 的文件走 mmap，小样例测不出来。
+     回归：e2e_mcp P8（垫到 >16KB 的副本，缓存命中后 write + strip 还原）。
+  5. MCP 进度通知：`tools/call` 的 `params._meta.progressToken` 存在时，执行期间由
+     ticker 线程发 `notifications/progress`（立即一条，之后每秒一条）；服务端单线程，
+     ticker 只在 dispatchTool 期间写 stdout，join 之后才发结果。回归：e2e_mcp P9。
+  6. CLI 重 TU 提示（直接 include ≥ 50 或源文件 ≥ 1 MiB 且未命中 PCH）**只在 stderr
+     是终端时打印**：插件会把成功路径上的 stderr 当降级警告弹给用户。
 - 想单步进入 LLVM/Clang 库内部：`./build.sh debug`（或手动下载 `.toolchain-debug` 并以
   `unix-default-debug` / `windows-msvc-debug` preset 以 Debug 编译）。普通断点只在自己代码里时，release 版即可。
 - debug asset 内附带完整 LLVM 源码树 `.toolchain-debug/llvm-src`（调试符号记录的是编译机
