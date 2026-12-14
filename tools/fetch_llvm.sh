@@ -22,11 +22,18 @@ if [ -z "$DEST" ]; then
 fi
 
 case "$(uname -s)" in
-  Linux*)  PLAT=linux ;;
-  MINGW*|MSYS*|CYGWIN*) PLAT=windows ;;
-  Darwin*) PLAT=macos ;;
+  Linux*)  PLAT=linux;  ARCH=x86_64 ;;
+  MINGW*|MSYS*|CYGWIN*) PLAT=windows; ARCH=x86_64 ;;
+  Darwin*) PLAT=macos
+           # macos-latest runner 是 arm64（Apple Silicon）；Intel Mac 仍按 x86_64 取
+           case "$(uname -m)" in
+             arm64|aarch64) ARCH=arm64 ;;
+             *)             ARCH=x86_64 ;;
+           esac ;;
   *) echo "unsupported platform: $(uname -s)" >&2; exit 1 ;;
 esac
+# 调试/特殊场景可显式覆盖架构（资产名按平台+架构区分）
+ARCH="${LOGC_LLVM_ARCH:-$ARCH}"
 
 TAG="toolchain-llvm-${VER}"
 REPO="${GITHUB_REPOSITORY:-javenleeCH/logcommenter}"
@@ -83,13 +90,13 @@ download_and_extract() {
 
 if [ "$BUILD" = "debug" ]; then
   # debug：三份 asset —— libs（.a/.lib+config）、headers（include+clang 内置头）、src（源码树）
-  download_and_extract "llvm-clang-${PLAT}-x86_64-${VER}-debug-libs.zip" "$DEST"
-  download_and_extract "llvm-clang-${PLAT}-x86_64-${VER}-debug-headers.zip" "$DEST"
+  download_and_extract "llvm-clang-${PLAT}-${ARCH}-${VER}-debug-libs.zip" "$DEST"
+  download_and_extract "llvm-clang-${PLAT}-${ARCH}-${VER}-debug-headers.zip" "$DEST"
   mkdir -p "$DEST/llvm-src"
   download_and_extract "llvm-clang-${VER}-src.zip" "$DEST/llvm-src"
 else
   # release：单 asset（库 + 头 + config + clang 内置头）
-  download_and_extract "llvm-clang-${PLAT}-x86_64-${VER}.zip" "$DEST"
+  download_and_extract "llvm-clang-${PLAT}-${ARCH}-${VER}.zip" "$DEST"
 fi
 
 echo "[fetch_llvm] installed to $DEST"

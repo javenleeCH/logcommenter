@@ -29,10 +29,39 @@ on:
         default: 'release'
         type: choice
         options: ['release', 'debug']
+      platform:
+        description: '构建哪些平台（补单个平台时不必把其余平台全量重建一遍）'
+        required: true
+        default: 'all'
+        type: choice
+        options: ['all', 'linux', 'windows', 'macos']
 
 jobs:
+  # 动态矩阵：按 platform 输入挑平台。macos-latest 是 arm64（Apple Silicon），
+  # 资产名按 平台-架构 区分（见 fetch_llvm.sh 的 ARCH 映射）。
+  plan:
+    name: plan matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          ALL='{"include":[
+            {"os":"ubuntu-latest","plat":"linux","arch":"x86_64","install":"sudo apt-get update && sudo apt-get install -y ccache ninja-build"},
+            {"os":"windows-latest","plat":"windows","arch":"x86_64","install":"choco install ccache -y && choco install ninja -y"},
+            {"os":"macos-latest","plat":"macos","arch":"arm64","install":"brew install ccache ninja"}]}'
+          if [ "$PLATFORM" = "all" ]; then
+            echo "matrix=$ALL" >> "$GITHUB_OUTPUT"
+          else
+            SEL=$(echo "$ALL" | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'include':[e for e in d['include'] if e['plat']==sys.argv[1]]}))" "$PLATFORM")
+            echo "matrix=$SEL" >> "$GITHUB_OUTPUT"
+
   build:
     name: toolchain (${{ matrix.os }}, ${{ github.event.inputs.build_type }})
+    needs: plan
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: "8G"
@@ -42,14 +71,7 @@ jobs:
       CCACHE_SLOPPINESS: time_macros,pch_defines,include_file_mtime,include_file_ctime
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            plat: linux
-            install: sudo apt-get update && sudo apt-get install -y ccache ninja-build
-          - os: windows-latest
-            plat: windows
-            install: choco install ccache -y && choco install ninja -y
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -73,9 +95,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.ccache
-          key: toolchain-${{ matrix.plat }}-${{ github.event.inputs.build_type }}-llvm-${{ github.event.inputs.llvm_version }}
+          key: toolchain-${{ matrix.plat }}-${{ matrix.arch }}-${{ github.event.inputs.build_type }}-llvm-${{ github.event.inputs.llvm_version }}
           restore-keys: |
-            toolchain-${{ matrix.plat }}-${{ github.event.inputs.build_type }}-
+            toolchain-${{ matrix.plat }}-${{ matrix.arch }}-${{ github.event.inputs.build_type }}-
 
       - name: Install ccache + ninja
         run: ${{ matrix.install }}
@@ -121,7 +143,11 @@ jobs:
       - name: Build & install
         shell: bash
         run: |
-          PAR=$( [ "$RUNNER_OS" = Windows ] && echo 4 || nproc )
+          case "$RUNNER_OS" in
+            Windows) PAR=4 ;;
+            macOS)   PAR=$(sysctl -n hw.ncpu) ;;
+            *)       PAR=$(nproc) ;;
+          esac
           BT="${{ github.event.inputs.build_type }}"
           if [ "$BT" = "debug" ]; then
             # debug：只构建 logcommenter 实际链接的 clang 库（clangTooling 链）+ X86 target
@@ -163,7 +189,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.ccache
-          key: toolchain-${{ matrix.plat }}-${{ github.event.inputs.build_type }}-llvm-${{ github.event.inputs.llvm_version }}
+          key: toolchain-${{ matrix.plat }}-${{ matrix.arch }}-${{ github.event.inputs.build_type }}-llvm-${{ github.event.inputs.llvm_version }}
 
       - name: Package assets
         shell: bash
@@ -174,8 +200,8 @@ jobs:
           # Linux/macOS 用 zip。
           if [ "$BT" = "debug" ]; then
             # debug：安装树拆成 libs / headers 两个 asset（各 < 2GiB），源码独立 src asset
-            LIBS_ASSET="llvm-clang-${{ matrix.plat }}-x86_64-${VER}-debug-libs.zip"
-            HDRS_ASSET="llvm-clang-${{ matrix.plat }}-x86_64-${VER}-debug-headers.zip"
+            LIBS_ASSET="llvm-clang-${{ matrix.plat }}-${{ matrix.arch }}-${VER}-debug-libs.zip"
+            HDRS_ASSET="llvm-clang-${{ matrix.plat }}-${{ matrix.arch }}-${VER}-debug-headers.zip"
             echo "LIBS_ASSET=$LIBS_ASSET" >> "$GITHUB_ENV"
             echo "HDRS_ASSET=$HDRS_ASSET" >> "$GITHUB_ENV"
             # libs：库 + cmake config
@@ -200,15 +226,15 @@ jobs:
             fi
             echo "libs asset: $(du -h "$LIBS_ASSET" | cut -f1)"
             echo "headers asset: $(du -h "$HDRS_ASSET" | cut -f1)"
-            # 源码树独立 asset（两平台共用，只由 Linux job 打包/上传一次）
-            if [ "$RUNNER_OS" != "Windows" ]; then
+            # 源码树独立 asset（各平台共用，只由 Linux job 打包/上传一次）
+            if [ "$RUNNER_OS" = "Linux" ]; then
               SRC_ASSET="llvm-clang-${VER}-src.zip"
               echo "SRC_ASSET=$SRC_ASSET" >> "$GITHUB_ENV"
               (cd llvm-project && zip -rq "../$SRC_ASSET" .)
               echo "src asset: $(du -h "$SRC_ASSET" | cut -f1)"
             fi
           else
-            ASSET="llvm-clang-${{ matrix.plat }}-x86_64-${VER}.zip"
+            ASSET="llvm-clang-${{ matrix.plat }}-${{ matrix.arch }}-${VER}.zip"
             echo "ASSET=$ASSET" >> "$GITHUB_ENV"
             if [ "$RUNNER_OS" = "Windows" ]; then
               powershell -Command 'Set-Location toolchain-install; Compress-Archive -Path * -DestinationPath ..\'"$ASSET"' -Force'
