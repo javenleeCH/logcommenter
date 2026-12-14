@@ -171,34 +171,37 @@ jobs:
           done
           if [ -z "$copied" ]; then echo "missing clang resource headers in toolchain" >&2; exit 1; fi
           export LOGCOMMENTER_DEBUG=1
+          # 内容检查必须是真门禁：grep 失败即退出（`grep && echo` 短路时 set -e
+          # 不会退出，等于没检查）。
+          check() { grep -Fq "$1" "$2" || { echo "FAIL: expected $1 in $2" >&2; cat "$2" >&2; exit 1; }; }
           # 位置由 tools/e2e_locate.py 按 token 定位（不再写死行号，改样例布局不红门禁）
           POS_DECL=$(python3 tools/e2e_locate.py src/sample.cpp total decl)
           POS_REF=$(python3 tools/e2e_locate.py src/sample.cpp total ref)
           # --comment：sample.cpp 中含 pengtest 的日志应被注释（输出 TextEdit "// "）
           "$EXE" --comment --file src/sample.cpp \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_comment.json
-          grep -Fq '"// "' /tmp/e2e_comment.json && echo "E2E comment OK"
+          check '"// "' /tmp/e2e_comment.json && echo "E2E comment OK"
           cat /tmp/e2e_comment.json
           # --inject --var：在变量 total 处注入观测日志（输出 TextEdit 含 total=）
           "$EXE" --inject --file src/sample.cpp --var total \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_inject.json
-          grep -Fq 'total=' /tmp/e2e_inject.json && echo "E2E inject(var) OK"
+          check 'total=' /tmp/e2e_inject.json && echo "E2E inject(var) OK"
           cat /tmp/e2e_inject.json
           # --inject --position：位置落在 total 声明的标识符 token 上，应按位置命中
           "$EXE" --inject --file src/sample.cpp --position "$POS_DECL" \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_pos.json
-          grep -Fq 'total=' /tmp/e2e_pos.json && echo "E2E inject(position) OK"
+          check 'total=' /tmp/e2e_pos.json && echo "E2E inject(position) OK"
           cat /tmp/e2e_pos.json
-          # 对象类型 fallback：Config 对象（不可 <<）应输出 (ptr) 地址观测
+          # 对象类型：Config（无 operator<<、有 public 成员）应走成员级展开
           "$EXE" --inject --file src/sample.cpp --var cfg \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_obj.json
-          grep -Fq '(ptr)' /tmp/e2e_obj.json && echo "E2E inject(object ptr) OK"
+          check '[obs] cfg=' /tmp/e2e_obj.json && echo "E2E inject(object members) OK"
           cat /tmp/e2e_obj.json
           # --inject --position 落在引用处（return total; 的标识符 token 上）：应解析到
           # 声明并在声明语句后注入（方案 §3.4）
           "$EXE" --inject --file src/sample.cpp --position "$POS_REF" \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_ref.json
-          grep -Fq 'total=' /tmp/e2e_ref.json && echo "E2E inject(position on ref) OK"
+          check 'total=' /tmp/e2e_ref.json && echo "E2E inject(position on ref) OK"
           cat /tmp/e2e_ref.json
           # 应用校验：把 inject 的 TextEdit 真正应用到副本上，
           # 结果必须仍是合法 C++（可再次解析）且重复注入幂等
