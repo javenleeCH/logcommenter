@@ -32,6 +32,7 @@
 #include "../logengine/format_table.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/TargetParser/Host.h"
 
 using namespace clang;
 using namespace clang::tooling;
@@ -124,19 +125,22 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
   // 剥离写文件类参数：-MMD/-MD/-MG 与带值的 -MF/-MT/-MQ/-o/
   // -serialize-diagnostic-file；MSVC 风格 /Fo /Fe /Fp /Yc /Yu /Yl（可带贴值
   // 或分离值）。PCH 构建路径上 /Fo 派生的输出名会覆盖 PCH 目标，必须剥掉。
+  std::string arch;  // 被剥离的 -arch 值（macOS 用来推导显式 -target）
   for (size_t i = 0; i < cleaned.size();) {
     const std::string &a = cleaned[i];
     // -arch <arch> 是驱动专有选项：cc1 模式不认（"unsupported option '-arch'
     // for target ''"，目标三元组还会因此变成 unknown）。macOS 的 compile_commands
-    // 常带 `-arch arm64`（CMake 按 CMAKE_OSX_ARCHITECTURES 注入）。剥掉后由驱动
-    // 按默认主机三元组处理（arm64 Mac 即 arm64-apple-darwin）。
+    // 常带 `-arch arm64`（CMake 按 CMAKE_OSX_ARCHITECTURES 注入）。剥掉后由下面的
+    // Darwin 分支显式补 -target。
     if (a == "-arch") {
+      if (i + 1 < cleaned.size()) arch = cleaned[i + 1];
       const long n = (i + 1 < cleaned.size()) ? 2 : 1;
       cleaned.erase(cleaned.begin() + static_cast<long>(i),
                     cleaned.begin() + static_cast<long>(i) + n);
       continue;
     }
     if (a.rfind("-arch=", 0) == 0) {
+      arch = a.substr(6);
       cleaned.erase(cleaned.begin() + static_cast<long>(i));
       continue;
     }
@@ -169,6 +173,28 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
     ++i;
   }
   CommandLineArguments out(cleaned.begin(), cleaned.end());
+#if defined(__APPLE__)
+  // macOS：显式给出目标三元组。LLVM 23 的 getDefaultTargetTriple() 会用
+  // std::getenv(LLVM_TARGET_TRIPLE_ENV) 覆盖默认值，而这个宏未设置时是空串——
+  // macOS 的 libc 对 getenv("") 的行为与 glibc 不同，结果默认三元组变成
+  // "unknown"，驱动生成的 cc1 调用是 `-triple unknown`，解析直接失败。
+  // 优先按原命令的 -arch 推导；否则用进程三元组（getProcessTriple 不走该环境变量）。
+  {
+    bool hasTarget = false;
+    for (const auto &a : out) {
+      if (a == "-target" || a == "--target" || a == "-triple" ||
+          a.rfind("--target=", 0) == 0 || a.rfind("-triple=", 0) == 0) {
+        hasTarget = true;
+        break;
+      }
+    }
+    if (!hasTarget) {
+      out.push_back("-target");
+      out.push_back(arch.empty() ? llvm::sys::getProcessTriple()
+                                 : arch + "-apple-macosx");
+    }
+  }
+#endif
   if (!rd.empty()) out.push_back("-resource-dir=" + rd);
   // 健壮化：MSVC(CMake) 的 compile_commands command 是 cl.exe / clang-cl。
   // 从编译器路径推导它所属工具链的 include（MSVC STL + Windows SDK ucrt/shared/um），

@@ -172,6 +172,12 @@
   （`try_compile() works only for enabled languages`，Linux/Windows 不触发）。
   工程本身没有 C 源文件，启用 C 仅为通过 LLVM 的 CMake 探测。
 
+- macOS 上引擎必须显式传 `-target`（`sanitizeCompileArgs` 的 `__APPLE__` 分支）：LLVM 23 的
+  `getDefaultTargetTriple()` 会用 `std::getenv(LLVM_TARGET_TRIPLE_ENV)` 覆盖默认值，而这个
+  宏未设置时是空串——macOS libc 对 `getenv("")` 的行为与 glibc 不同，默认三元组变成
+  `unknown`，ClangTool 生成的 cc1 调用是 `-triple unknown`，解析直接失败（Linux/Windows
+  不触发）。用 `llvm::sys::getProcessTriple()`（不走该环境变量）或按 `-arch` 推导。
+  macOS 工具链还需 `LLVM_TARGETS_TO_BUILD` 含 AArch64（arm64 三元组要目标已注册）。
 - `-resource-dir` 必须指向**直接包含 `include/` 的版本目录**（标准布局 `lib/clang/<ver>`），
   不能只给 exe 所在目录；clang 只从 `<resource-dir>/include` 找 builtin 头（stddef.h 等），
   `-isystem` 对它们无效。
