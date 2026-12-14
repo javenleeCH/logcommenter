@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(logcommenter VERSION 0.5.0 LANGUAGES CXX)
+# C 语言只为 LLVM 的 CMake 配置探测而启用：macOS 的工具链启用了 LibEdit，
+# LLVMConfig.cmake 的 FindLibEdit 会 check_include_file("histedit.h")，而
+# check_include_file 只对已启用的语言可用（只启用 CXX 时在 macOS 上直接报错）。
+# 工程本身没有 C 源文件。
+project(logcommenter VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

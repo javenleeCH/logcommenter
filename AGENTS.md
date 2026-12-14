@@ -166,6 +166,12 @@
 
 ## clang resource-dir（核心坑，曾造成连续十余次 CI 失败）
 
+- `project()` 必须 `LANGUAGES C CXX`：macOS 的预编译工具链启用了 LibEdit，
+  `LLVMConfig.cmake` 的 `FindLibEdit.cmake` 会 `check_include_file("histedit.h")`，
+  而它只对已启用的语言可用——只启用 CXX 时在 macOS 上 configure 直接报错
+  （`try_compile() works only for enabled languages`，Linux/Windows 不触发）。
+  工程本身没有 C 源文件，启用 C 仅为通过 LLVM 的 CMake 探测。
+
 - `-resource-dir` 必须指向**直接包含 `include/` 的版本目录**（标准布局 `lib/clang/<ver>`），
   不能只给 exe 所在目录；clang 只从 `<resource-dir>/include` 找 builtin 头（stddef.h 等），
   `-isystem` 对它们无效。
