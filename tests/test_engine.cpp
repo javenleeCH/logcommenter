@@ -88,9 +88,9 @@ TEST_CASE(engine_sanitize_gcc_args) {
   EXPECT_TRUE(contains(out, "a.cpp"));
   EXPECT_TRUE(contains(out, "-resource-dir=/rd"));
 #if defined(__APPLE__)
-  // macOS 额外补 `-target <triple>`（见 sanitizeCompileArgs）
+  // macOS 额外补 `-target <triple>`，以及（有 SDK 时）`-isysroot <sdk>`
   EXPECT_TRUE(contains(out, "-target"));
-  EXPECT_EQ(out.size(), 9u);
+  EXPECT_EQ(out.size(), 7u + 2u + (contains(out, "-isysroot") ? 2u : 0u));
 #else
   EXPECT_EQ(out.size(), 7u);
   EXPECT_EQ_STR(out[5], "a.cpp");
@@ -106,7 +106,7 @@ TEST_CASE(engine_sanitize_dep_file_args) {
   EXPECT_TRUE(contains(out, "x.cpp"));
 #if defined(__APPLE__)
   EXPECT_TRUE(contains(out, "-target"));
-  EXPECT_EQ(out.size(), 4u);
+  EXPECT_EQ(out.size(), 2u + 2u + (contains(out, "-isysroot") ? 2u : 0u));
 #else
   EXPECT_EQ(out.size(), 2u);
   EXPECT_EQ_STR(out[1], "x.cpp");
@@ -129,7 +129,7 @@ TEST_CASE(engine_sanitize_arch_args) {
   // macOS：按被剥离的 -arch 补显式 -target（最后一个 -arch 生效，与驱动一致）
   EXPECT_TRUE(contains(out, "-target"));
   EXPECT_TRUE(contains(out, "x86_64-apple-macosx"));
-  EXPECT_EQ(out.size(), 5u);
+  EXPECT_EQ(out.size(), 3u + 2u + (contains(out, "-isysroot") ? 2u : 0u));
 #else
   EXPECT_EQ(out.size(), 3u);
 #endif

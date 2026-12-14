@@ -62,6 +62,27 @@ bool stderrIsTty() {
 #endif
 }
 
+#if defined(__APPLE__)
+// macOS SDK 路径（`xcrun --show-sdk-path`），进程内只查一次；失败返回空串。
+std::string macosSdkPath() {
+  static std::string cached;
+  static bool done = false;
+  if (done) return cached;
+  done = true;
+  FILE *p = popen("xcrun --show-sdk-path 2>/dev/null", "r");
+  if (!p) return cached;
+  char buf[4096];
+  std::string s;
+  while (std::fgets(buf, sizeof buf, p)) s += buf;
+  pclose(p);
+  while (!s.empty() &&
+         (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+    s.pop_back();
+  cached = s;
+  return cached;
+}
+#endif
+
 // 把单条条目写为临时 compile_commands.json，避免 loadFromFile 全量解析 1GB。
 // 不用 std::tmpnam：可预测文件名有竞态与符号链接攻击面（且 MSVC C4996），
 // 改用 temp 目录 + 进程 PID + 进程内序号构造唯一名。
@@ -181,17 +202,30 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
   // 优先按原命令的 -arch 推导；否则用进程三元组（getProcessTriple 不走该环境变量）。
   {
     bool hasTarget = false;
+    bool hasSysroot = false;
     for (const auto &a : out) {
       if (a == "-target" || a == "--target" || a == "-triple" ||
           a.rfind("--target=", 0) == 0 || a.rfind("-triple=", 0) == 0) {
         hasTarget = true;
-        break;
+      } else if (a == "-isysroot" || a.rfind("-isysroot=", 0) == 0 ||
+                 a == "--sysroot" || a.rfind("--sysroot=", 0) == 0) {
+        hasSysroot = true;
       }
     }
     if (!hasTarget) {
       out.push_back("-target");
       out.push_back(arch.empty() ? llvm::sys::getProcessTriple()
                                  : arch + "-apple-macosx");
+    }
+    // 补 -isysroot（SDK）：驱动模拟不会像 Apple clang 那样自己查 SDK，缺了它
+    // libc++ 头（<SDK>/usr/include/c++/v1）找不到，任何 #include <iostream>
+    // 都会 "file not found"。xcrun 不可用（没装 Command Line Tools）时跳过。
+    if (!hasSysroot) {
+      const std::string sdk = macosSdkPath();
+      if (!sdk.empty()) {
+        out.push_back("-isysroot");
+        out.push_back(sdk);
+      }
     }
   }
 #endif

@@ -178,6 +178,10 @@
   `unknown`，ClangTool 生成的 cc1 调用是 `-triple unknown`，解析直接失败（Linux/Windows
   不触发）。用 `llvm::sys::getProcessTriple()`（不走该环境变量）或按 `-arch` 推导。
   macOS 工具链还需 `LLVM_TARGETS_TO_BUILD` 含 AArch64（arm64 三元组要目标已注册）。
+- macOS 上还要补 `-isysroot <xcrun --show-sdk-path>`（同在 `__APPLE__` 分支，进程内只查
+  一次；原命令已有 `-isysroot`/`--sysroot` 则不补）：驱动模拟不会像 Apple clang 那样自己
+  查 SDK，缺了它 libc++ 头（`<SDK>/usr/include/c++/v1`）找不到，任何 `#include <iostream>`
+  都报 "file not found"。
 - `-resource-dir` 必须指向**直接包含 `include/` 的版本目录**（标准布局 `lib/clang/<ver>`），
   不能只给 exe 所在目录；clang 只从 `<resource-dir>/include` 找 builtin 头（stddef.h 等），
   `-isystem` 对它们无效。
