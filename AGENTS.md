@@ -26,7 +26,8 @@
 - 纯逻辑单测（改 `src/logengine/` 后必跑，无 Clang 依赖）：
   `cmake --build build/unix-default --target logcommenter_tests && ./build/unix-default/logcommenter_tests`
 - 格式与行尾门禁（CI：core job 跑行尾、ast job Linux 跑格式）：
-  `python3 tools/check_eol.py`（跟踪的文本文件必须 LF；CRLF 允许清单见脚本）、
+  `python3 tools/check_eol.py`（本地查工作区；**CI 用 `--index` 查提交内容**——Windows
+  runner 的 checkout（core.autocrlf）会把工作区整体转成 CRLF，查工作区必红）、
   `python3 tools/check_format.py --clang-format .toolchain/bin/clang-format`（全量
   `.clang-format` 检查，用工具链自带 clang-format 钉版本；`src/sample.cpp` 与
   `tests/e2e/` 不参与——布局被 E2E 行号断言绑定）。提交前两者都要绿。

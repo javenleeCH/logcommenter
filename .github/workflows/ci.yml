@@ -43,9 +43,10 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir ${{ matrix.build_dir }} --output-on-failure
 
-      # 行尾门禁：跟踪的文本文件必须是 LF（CRLF 允许清单见 tools/check_eol.py）
+      # 行尾门禁：提交内容（索引 blob）必须是 LF。查索引而非工作区——Windows runner
+      # 的 checkout（core.autocrlf）会把工作区转成 CRLF，提交内容仍是 LF。
       - name: EOL gate (LF only)
-        run: python3 tools/check_eol.py
+        run: python3 tools/check_eol.py --index
         shell: bash
 
       # 性能门禁（仅 Linux）：合成 300MB compile_commands，断言流式扫描
