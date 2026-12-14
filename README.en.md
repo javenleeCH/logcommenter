@@ -230,9 +230,9 @@ Per-phase timing (`LOGC_TIMING=1`, GrPipeline.cpp): **88–92% is in clang parsi
 
 ## Release
 
-See `.github/workflows/release.yml` for the release flow: **Linux x64 / Windows x64** download the prebuilt LLVM (release) static toolchain, build logcommenter, produce platform-prefixed zips and attach them to the release tag. The latest capabilities such as `--inject --position` are defined by the release binaries.
+See `.github/workflows/release.yml` for the release flow: **Linux x64 / Windows x64 / macOS arm64** download the prebuilt LLVM (release) static toolchain, build logcommenter, produce platform-prefixed zips and attach them to the release tag. The latest capabilities such as `--inject --position` are defined by the release binaries.
 
-> macOS is not supported for now (compiling LLVM on the spot takes too long from cold); if needed later, it can be added back with one matrix line in release.yml.
+> macOS (arm64) is backed by the prebuilt toolchain asset from `toolchain.yml` with `platform=macos` (`llvm-clang-macos-arm64-<ver>.zip`); both the `ast` job and the release cover it. Intel Macs need a separate x86_64 toolchain. The plugin's auto-download only knows the Windows/Linux asset names, so on macOS set `logcommenter.cliPath` manually.
 
 ### Distribution channels
 

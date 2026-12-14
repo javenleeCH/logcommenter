@@ -243,9 +243,9 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## Release
 
-发布流程见 `.github/workflows/release.yml`：**Linux x64 / Windows x64** 下载预编译 LLVM（release）静态工具链、构建 logcommenter，产出带平台前缀的 zip 并附加到 release tag。`--inject --position` 等最新能力以 release 二进制为准。
+发布流程见 `.github/workflows/release.yml`：**Linux x64 / Windows x64 / macOS arm64** 下载预编译 LLVM（release）静态工具链、构建 logcommenter，产出带平台前缀的 zip 并附加到 release tag。`--inject --position` 等最新能力以 release 二进制为准。
 
-> macOS 暂不支持（现场编译 LLVM 冷编耗时过长），后续需要时可在 release.yml 补一行 matrix 加回。
+> macOS（arm64）由 `toolchain.yml` 的 `platform=macos` 预编译工具链 asset 支撑（`llvm-clang-macos-arm64-<ver>.zip`），`ast` job 与 release 均已覆盖；Intel Mac 需另建 x86_64 工具链。插件的自动下载目前只认 Windows/Linux 资产名，macOS 上请手动配置 `logcommenter.cliPath`。
 
 ### 分发渠道
 

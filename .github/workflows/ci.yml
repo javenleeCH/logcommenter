@@ -111,6 +111,12 @@ jobs:
             exe: logcommenter.exe
             jobs: "4"
             install_ninja: choco install ninja -y
+          - os: macos-latest
+            preset: unix-default
+            build_dir: build/unix-default
+            exe: logcommenter
+            jobs: "$(sysctl -n hw.ncpu)"
+            install_ninja: brew install ninja
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

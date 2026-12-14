@@ -184,8 +184,11 @@
 - LLVM 不再在 CI 现场编译：`toolchain.yml` 预编译成 release asset（release + debug 两版），
   ci/release 经 `fetch_llvm.sh` 下载 **release** 版复用。没有 LLVM 源码构建，也就**不需要
   ccache / LLVM 源码缓存**（项目自身源码很小，编译很快）。
-- `fetch_llvm.sh` 按平台+构建类型选 asset（`llvm-clang-<plat>-x86_64-<ver>[-debug].zip`），
-  已存在则跳过；代理/自签证书环境用 `LOGC_DISABLE_SSL=1`（curl -k）。
+- `fetch_llvm.sh` 按平台+架构+构建类型选 asset（`llvm-clang-<plat>-<arch>-<ver>[-debug].zip`；
+  macOS arm64 runner 用 `arm64`，其余 `x86_64`，`LOGC_LLVM_ARCH` 可覆盖），已存在则跳过；
+  代理/自签证书环境用 `LOGC_DISABLE_SSL=1`（curl -k）。
+  `toolchain.yml` 的 dispatch 带 `platform` 输入（all/linux/windows/macos），补单个平台时
+  不必把其余平台全量重建；macOS 上没有 `nproc`，用 `sysctl -n hw.ncpu`。
 - Debug 版 asset 体积较大（带 -g 符号 + 源码树，可能 >1GB/平台），只在本地需要步进调试时下载；
   CI/release 一律用 release 版，勿引入 debug 到门禁。
 - ci.yml E2E 冒烟的位置不再写死行号：`tools/e2e_locate.py <file> <ident> decl|ref`

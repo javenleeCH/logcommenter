@@ -31,6 +31,12 @@ jobs:
             build_dir: build/windows-msvc
             exe: logcommenter.exe
             install_ninja: choco install ninja -y
+          - os: macos-latest
+            artifact: logcommenter-macos-arm64
+            preset: unix-default
+            build_dir: build/unix-default
+            exe: logcommenter
+            install_ninja: brew install ninja
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -55,7 +61,13 @@ jobs:
         shell: bash
 
       - name: Build logcommenter
-        run: cmake --build ${{ matrix.build_dir }} --target logcommenter --parallel $( [ "$RUNNER_OS" = "Windows" ] && echo 4 || nproc )
+        run: |
+          case "$RUNNER_OS" in
+            Windows) PAR=4 ;;
+            macOS)   PAR=$(sysctl -n hw.ncpu) ;;
+            *)       PAR=$(nproc) ;;
+          esac
+          cmake --build ${{ matrix.build_dir }} --target logcommenter --parallel "$PAR"
         shell: bash
 
       - name: Package zip
