@@ -255,6 +255,14 @@
   **Windows 必须优先用仓库工具链**：runner PATH 预装的 LLVM 版本随镜像变（曾为 20），
   低于已装 MSVC STL 的最低要求时 `yvals_core.h` 直接 `STL1000: expected Clang 22 or newer`
   编译失败（B 组 C 场景编译校验即红）；用与引擎同版本的 `.toolchain/bin/clang++.exe` 才稳。
+- B-group 字节级还原比对（O 场景 strip 还原）依赖行尾：runner 的 Windows checkout
+  （core.autocrlf）把跟踪的 fixture 检出成 CRLF，`apply_edits` 必须 `newline=""`
+  读写并按目标行行尾插入，写回结果的 `open(..., "w")` 同样要 `newline=""`。
+  默认文本模式会把 CRLF 归一成 LF，strip 还原出 LF 与 CRLF 原件不等 →
+  `strip did not restore bytes`（本机 LF 检出永远绿，只有 CI 复现）。
+- e2e_mcp.py 的 stderr 由后台线程收集，服务端写 timing 标记与写响应几乎同时：
+  读到响应后立刻断言 `stderr_lines` 会漏掉末尾标记（CI 偶发 `no ast-cache-hit` /
+  P3 趟数多算）。断言前先 `c.wait_totals(n)`（每次引擎执行恰好一行 `[timing] TOTAL`）。
 - compile_commands 路径匹配：比较必须走 `normalizeCompare`（统一斜杠 + Windows 盘符/路径段
   小写折叠，Linux 保持大小写敏感）。VSCode `document.uri.fsPath` 返回小写盘符 `d:\...`，
   而条目常存大写 `D:/...`；`_fullpath`/GetFullPathName 保留盘符原始大小写、不折叠，只统一

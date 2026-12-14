@@ -81,13 +81,21 @@ def run_quiet(exe, args, **kw):
 
 
 def apply_edits(path, edits):
-    """按 (line,col) 从后往前应用 TextEdit（同文件多 edit 时行号不偏移）。"""
-    lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+    """按 (line,col) 从后往前应用 TextEdit（同文件多 edit 时行号不偏移）。
+    newline="" 读写、插入文本按目标行行尾换行：与引擎 --write / 插件 applyEdit
+    的 CRLF 保持语义一致。默认文本模式会把 CRLF 归一成 LF，Windows runner 的
+    checkout（core.autocrlf）把跟踪的 fixture 检出成 CRLF 时，O 场景的字节级
+    还原比对必失败（strip 还原出 LF，与 CRLF 原件不等）。"""
+    with open(path, encoding="utf-8", newline="") as f:
+        lines = f.read().splitlines(keepends=True)
     ordered = sorted(edits, key=lambda e: (-e["range"]["start"]["line"],
                                            -e["range"]["start"]["col"]))
     for e in ordered:
         ln, col = e["range"]["start"]["line"], e["range"]["start"]["col"]
-        lines[ln - 1] = lines[ln - 1][:col - 1] + e["text"] + lines[ln - 1][col - 1:]
+        line = lines[ln - 1]
+        eol = "\r\n" if line.endswith("\r\n") else "\n"
+        text = e["text"].replace("\r\n", "\n").replace("\n", eol)
+        lines[ln - 1] = line[:col - 1] + text + line[col - 1:]
     return "".join(lines)
 
 
@@ -160,11 +168,11 @@ def main():
     # C) apply（头文件副本换名 + cpp 副本改 include）→ 编译验证
     hdr_e2e = os.path.join(e2e_dir, "friend_widget_e2e.h")
     applied = os.path.join(e2e_dir, "e2e_applied_friend_sample.cpp")
-    with open(hdr_e2e, "w", encoding="utf-8") as f:
+    with open(hdr_e2e, "w", encoding="utf-8", newline="") as f:
         f.write(apply_edits(hdr, fr_edits))
     content = apply_edits(src, obs_edits)
     content = content.replace('"friend_widget.h"', '"friend_widget_e2e.h"')
-    with open(applied, "w", encoding="utf-8") as f:
+    with open(applied, "w", encoding="utf-8", newline="") as f:
         f.write(content)
     cc = find_clangxx()
     if not cc:
@@ -337,7 +345,7 @@ def main():
             fail("container %s inject on copy produced nothing" % var)
         # 先读改再写回：open(w) 会先截断文件，不能在 apply_edits 读取前打开
         content = apply_edits(applied_c, edits)
-        with open(applied_c, "w", encoding="utf-8") as f:
+        with open(applied_c, "w", encoding="utf-8", newline="") as f:
             f.write(content)
     r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
                         applied_c], capture_output=True, text=True, encoding="utf-8")

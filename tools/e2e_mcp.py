@@ -87,6 +87,17 @@ class McpClient:
         self._t.join(timeout=5)
         return rc
 
+    def wait_totals(self, n, timeout=15.0):
+        """等 stderr 收集线程追上：每次引擎执行恰好打一行 [timing] TOTAL。
+        服务端写 stderr 标记与写 stdout 响应几乎同时，主线程读到响应后立刻断言
+        stderr_lines 会漏掉末尾标记（CI 上偶发 no ast-cache-hit / 趟数多算）。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if sum(1 for l in self.stderr_lines
+                   if "[timing] TOTAL" in l) >= n:
+                return
+            time.sleep(0.01)
+
 
 def edits_of(d):
     # 单文件对象协议 {file, edits}；跨文件数组协议此处不出现
@@ -130,6 +141,7 @@ def main():
     t0 = time.perf_counter()
     d1 = c.tool_json(c.call_tool("inject", inj))
     t1 = time.perf_counter() - t0
+    c.wait_totals(1)
     if not edits_of(d1):
         fail("inject(var) produced no edits")
     t0 = time.perf_counter()
@@ -138,6 +150,7 @@ def main():
     d2 = c.tool_json(resp2)
     if json.dumps(d1, sort_keys=True) != json.dumps(d2, sort_keys=True):
         fail("cache-hit output differs from first parse")
+    c.wait_totals(2)
     hits = [l for l in c.stderr_lines if "ast-cache-hit" in l]
     if not hits:
         fail("no ast-cache-hit timing marker; stderr:\n" +
@@ -163,6 +176,7 @@ def main():
     texts = " ".join(e["text"] for e in e3)
     if "total=" not in texts or "(ptr)" not in texts:
         fail("vars[] edits missing targets: %s" % texts)
+    c.wait_totals(3)
     after = passes()
     if after - before != 1:
         fail("vars[] should run one engine pass, got %d" % (after - before))
