@@ -32,9 +32,8 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
 // 内容，warn 承载给用户的提示（非空时调用方应转发到 stderr/插件提示）。
 // session 非空时走服务模式：索引常驻 + AST 缓存命中只重跑 matcher。
 bool runClangEngine(const CliArgs &args, const std::string &compileJson,
-                    const std::string &exePath,
-                    std::vector<TextEdit> *edits, std::string *err,
-                    std::string *warn = nullptr,
+                    const std::string &exePath, std::vector<TextEdit> *edits,
+                    std::string *err, std::string *warn = nullptr,
                     EngineSession *session = nullptr);
 
 }  // namespace logc

@@ -25,6 +25,9 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_locate import locate  # noqa: E402
+
 
 def fail(msg):
     sys.exit("FAIL: " + msg)
@@ -182,11 +185,13 @@ def main():
         fail("vars[] should run one engine pass, got %d" % (after - before))
     print("P3 multi-vars single-pass OK")
 
-    # P4 多位置单趟：10:8（total 声明）+ 14:12（total 引用）→ 去重后 1 条；
-    #    换 11:10（cfg 声明）凑两个不同变量
+    # P4 多位置单趟：total 声明 + cfg 声明两个不同变量的位置（按 token 定位，
+    #    不写死行号）→ 各 1 条 edit
+    p_total = "%d:%d" % locate(src, "total", "decl")
+    p_cfg = "%d:%d" % locate(src, "cfg", "decl")
     d4 = c.tool_json(c.call_tool(
         "inject", {"file": src, "compile_commands": cc,
-                   "positions": ["10:8", "11:10"]}))
+                   "positions": [p_total, p_cfg]}))
     e4 = edits_of(d4)
     if len(e4) != 2:
         fail("positions[] expected 2 edits, got %d: %s" % (len(e4), e4))

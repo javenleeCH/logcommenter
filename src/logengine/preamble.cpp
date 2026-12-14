@@ -16,8 +16,8 @@ std::string extractPreamble(const std::string &text) {
   size_t i = 0;
   std::string out;
   // BOM 原样保留（写出的 preamble 文件仍带 BOM，重解析语义一致）。
-  if (n >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
-      (unsigned char)text[2] == 0xBF) {
+  if (n >= 3 && (unsigned char)text[0] == 0xEF &&
+      (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) {
     out += text.substr(0, 3);
     i = 3;
   }
@@ -52,12 +52,17 @@ std::string extractPreamble(const std::string &text) {
         for (size_t k = 0; k + 1 < line.size(); ++k) {
           char c = line[k];
           if (inS || inChr) {
-            if (c == '\\') { ++k; continue; }
+            if (c == '\\') {
+              ++k;
+              continue;
+            }
             if ((inS && c == '"') || (inChr && c == '\'')) inS = inChr = false;
           } else if (c == '"') inS = true;
           else if (c == '\'') inChr = true;
-          else if (c == '/' && line[k + 1] == '*') { inBlock = true; break; }
-          else if (c == '/' && line[k + 1] == '/') break;  // 行注释
+          else if (c == '/' && line[k + 1] == '*') {
+            inBlock = true;
+            break;
+          } else if (c == '/' && line[k + 1] == '/') break;  // 行注释
         }
       } else {
         // 代码行：置空占位保行号，但保留行内真实注释部分（否则跨行注释
@@ -70,13 +75,24 @@ std::string extractPreamble(const std::string &text) {
         while (k < line.size()) {
           char c = line[k];
           if (inS) {
-            if (c == '\\') { k += 2; continue; }
+            if (c == '\\') {
+              k += 2;
+              continue;
+            }
             if ((inS == 1 && c == '"') || (inS == 2 && c == '\'')) inS = 0;
             ++k;
             continue;
           }
-          if (c == '"') { inS = 1; ++k; continue; }
-          if (c == '\'') { inS = 2; ++k; continue; }
+          if (c == '"') {
+            inS = 1;
+            ++k;
+            continue;
+          }
+          if (c == '\'') {
+            inS = 2;
+            ++k;
+            continue;
+          }
           if (c == '/' && k + 1 < line.size() && line[k + 1] == '*') {
             size_t close = line.find("*/", k + 2);
             if (close == std::string::npos) {

@@ -13,9 +13,10 @@
 namespace logc {
 
 struct AstFormat {
-  bool streamable = false;    // expr 可直接作为 std::ostream << 的右操作数
-  bool needsSstream = false;  // 生成表达式用到 std::ostringstream（需 <sstream>）
-  std::string expr;           // 观测表达式（基于传入的访问表达式构造）
+  bool streamable = false;  // expr 可直接作为 std::ostream << 的右操作数
+  bool needsSstream =
+      false;         // 生成表达式用到 std::ostringstream（需 <sstream>）
+  std::string expr;  // 观测表达式（基于传入的访问表达式构造）
 };
 
 // 按 QualType 分类并生成观测表达式。varExpr 是变量/成员的访问表达式

@@ -24,7 +24,7 @@ jobs:
             build_dir: build/unix-default
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install ninja (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
@@ -43,6 +43,11 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir ${{ matrix.build_dir }} --output-on-failure
 
+      # 行尾门禁：跟踪的文本文件必须是 LF（CRLF 允许清单见 tools/check_eol.py）
+      - name: EOL gate (LF only)
+        run: python3 tools/check_eol.py
+        shell: bash
+
       # 性能门禁（仅 Linux）：合成 300MB compile_commands，断言流式扫描
       # 峰值 RSS / 冷扫与缓存往返耗时 / 单条定位毫秒级（tools/bench_big_cc.py）
       - name: Perf gate (big compile_commands)
@@ -56,8 +61,8 @@ jobs:
     name: plugin (vscode)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
       - name: Install deps
@@ -93,7 +98,7 @@ jobs:
             install_ninja: choco install ninja -y
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 下载预编译 LLVM（包含静态库、头、CMake config、clang 内置头）
       - name: Fetch prebuilt LLVM/Clang
@@ -128,6 +133,13 @@ jobs:
         run: ctest --test-dir ${{ matrix.build_dir }} --output-on-failure
         shell: bash
 
+      # 格式门禁（仅 Linux）：用预编译工具链自带的 clang-format（版本钉死，与本地
+      # 开发一致）；src/sample.cpp 与 tests/e2e/ 不参与（布局被 E2E 行号断言绑定）
+      - name: Format gate (pinned toolchain clang-format)
+        if: runner.os == 'Linux'
+        run: python3 tools/check_format.py --clang-format .toolchain/bin/clang-format
+        shell: bash
+
       - name: E2E smoke (comment + inject)
         run: |
           set -e
@@ -144,6 +156,9 @@ jobs:
           done
           if [ -z "$copied" ]; then echo "missing clang resource headers in toolchain" >&2; exit 1; fi
           export LOGCOMMENTER_DEBUG=1
+          # 位置由 tools/e2e_locate.py 按 token 定位（不再写死行号，改样例布局不红门禁）
+          POS_DECL=$(python3 tools/e2e_locate.py src/sample.cpp total decl)
+          POS_REF=$(python3 tools/e2e_locate.py src/sample.cpp total ref)
           # --comment：sample.cpp 中含 pengtest 的日志应被注释（输出 TextEdit "// "）
           "$EXE" --comment --file src/sample.cpp \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_comment.json
@@ -154,8 +169,8 @@ jobs:
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_inject.json
           grep -Fq 'total=' /tmp/e2e_inject.json && echo "E2E inject(var) OK"
           cat /tmp/e2e_inject.json
-          # --inject --position：total 定义在第 10 行（标识符 col7-11），选 10:8 应按位置命中
-          "$EXE" --inject --file src/sample.cpp --position 10:8 \
+          # --inject --position：位置落在 total 声明的标识符 token 上，应按位置命中
+          "$EXE" --inject --file src/sample.cpp --position "$POS_DECL" \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_pos.json
           grep -Fq 'total=' /tmp/e2e_pos.json && echo "E2E inject(position) OK"
           cat /tmp/e2e_pos.json
@@ -164,9 +179,9 @@ jobs:
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_obj.json
           grep -Fq '(ptr)' /tmp/e2e_obj.json && echo "E2E inject(object ptr) OK"
           cat /tmp/e2e_obj.json
-          # --inject --position 落在引用处（return total; 第 14 行，total 标识符
-          # col10-14）：应解析到声明并在声明语句后注入（方案 §3.4）
-          "$EXE" --inject --file src/sample.cpp --position 14:12 \
+          # --inject --position 落在引用处（return total; 的标识符 token 上）：应解析到
+          # 声明并在声明语句后注入（方案 §3.4）
+          "$EXE" --inject --file src/sample.cpp --position "$POS_REF" \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_ref.json
           grep -Fq 'total=' /tmp/e2e_ref.json && echo "E2E inject(position on ref) OK"
           cat /tmp/e2e_ref.json

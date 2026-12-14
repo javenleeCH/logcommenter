@@ -25,12 +25,18 @@
   始终是 release 版 + Release 构建，不受影响。
 - 纯逻辑单测（改 `src/logengine/` 后必跑，无 Clang 依赖）：
   `cmake --build build/unix-default --target logcommenter_tests && ./build/unix-default/logcommenter_tests`
+- 格式与行尾门禁（CI：core job 跑行尾、ast job Linux 跑格式）：
+  `python3 tools/check_eol.py`（跟踪的文本文件必须 LF；CRLF 允许清单见脚本）、
+  `python3 tools/check_format.py --clang-format .toolchain/bin/clang-format`（全量
+  `.clang-format` 检查，用工具链自带 clang-format 钉版本；`src/sample.cpp` 与
+  `tests/e2e/` 不参与——布局被 E2E 行号断言绑定）。提交前两者都要绿。
 - 性能门禁（core-only，CI core job Linux 跑）：`tools/bench_big_cc.py <logcommenter_bench> [mb]`
   生成数百 MB 合成 MSVC 风格 compile_commands，断言冷扫/缓存往返/单条定位耗时与峰值 RSS。
   `tools/gen_big_cc.py` 的文件命名约定与 `tools/bench_index.cpp` 强耦合，改一处必须同步另一处。
 - E2E 冒烟（与 CI `ast` job 的四场景一一对应，见 `.github/workflows/ci.yml`）：
-  对 `src/sample.cpp` 跑 `--comment` / `--inject --var total` / `--inject --position 10:8` /
-  `--inject --var cfg`，compile-commands 用 `build/unix-default/compile_commands.json`。
+  对 `src/sample.cpp` 跑 `--comment` / `--inject --var total` / `--inject --var cfg` /
+  `--inject --position`（位置由 `tools/e2e_locate.py <file> <ident> decl|ref` 按 token
+  定位，不写死行号），compile-commands 用 `build/unix-default/compile_commands.json`。
 - 只改 `logengine`（纯逻辑）时用 `-DLOGCOMMENTER_BUILD_AST=OFF` 可跳过 LLVM。
 - VSCode 插件薄壳（`vscode/`，TypeScript）：`cd vscode && npm install && npm test`
   （tsc → `dist/`，`node --test dist/test/*.test.js`；CI `plugin` job）。
@@ -114,6 +120,9 @@
   幂等标记 = 首个 {expr} 前的渲染前缀（换模板即换约定，旧行不再匹配属预期）；
   降级路径同样套模板（{type} 为空）。插件 `logcommenter.template`。回归：N 组。
 - compile_commands 用偏移索引（`.logc-idx`）seek+read 单条取参，绝不整载 1GB；
+  **未显式给 `--compile-commands`（MCP 的 `compile_commands`）时，自 `--file` 所在目录
+  逐级向上探测 `compile_commands.json`**（`logengine/discover.h`，纯逻辑有单测；就近
+  优先，探测不到仍按缺参报错退出 2）。
   索引按 mtime+size 双检失效。readEntry 的归一化匹配走预建 norm_ 表（O(log n)）：
   逐条 normalizeCompare 线性扫描在数十万条目下每次查询上百毫秒，"秒级定位"不成立。
   **v4：相对 file 条目（gn/CMake 真实 db 常见，skia 3347 条全是）在建索引时
@@ -128,8 +137,9 @@
 - 类型感知观测走 AST 分类（`src/clang/type_format.*`，QualType 语义）：容器生成
   range-for IIFE 内容打印（嵌套两层上限），用到 std::ostringstream 时引擎在主文件
   补 `#include <sstream>` edit（已有则跳过，file 留空保持单文件协议）。
-  `logengine/format_table` 的字符串启发式只保留给无 AST 路径与 operator<< 拼写近似，
-  不得再用于引擎侧类型判定（char16_t*、函数指针等会误判）。
+  `logengine/format_table` 只剩 `simplifyType`（operator<< 实查的类型规整）与
+  `renderObsTemplate`（--template）；字符串启发式的类型判定已删除（无生产调用方，
+  char16_t*、函数指针等会误判），勿再加回——类型判定只在 AST 侧。
 - 幂等（产品要求）：`--comment` 天然跳过已注释语句；`--inject` 不得重复注入——
   单次调用内已按 canonical decl 去重；**跨调用**由 `alreadyObserved()`
   （`src/clang/engine_match.cpp`，插入点后至多两行内匹配该变量的 `[obs]` 标记）
@@ -163,8 +173,9 @@
   已存在则跳过；代理/自签证书环境用 `LOGC_DISABLE_SSL=1`（curl -k）。
 - Debug 版 asset 体积较大（带 -g 符号 + 源码树，可能 >1GB/平台），只在本地需要步进调试时下载；
   CI/release 一律用 release 版，勿引入 debug 到门禁。
-- ci.yml E2E 冒烟的行号（如 `--position 10:8`）与 `src/sample.cpp` 强耦合：
-  改 sample.cpp 布局必须同步改 ci.yml 里的行号与注释。
+- ci.yml E2E 冒烟的位置不再写死行号：`tools/e2e_locate.py <file> <ident> decl|ref`
+  按 token 定位 `line:col`（e2e_mcp P4 同用）；`tests/e2e/` fixture 的行号仍被
+  e2e_bgroup 断言绑定（如 `--position 11:1`），改 fixture 布局要同步脚本。
 - release 打包从预编译工具链 `.toolchain/lib/clang/*/include` 复制资源头（含 tablegen 产物，完整）。
 
 ## VSCode 插件 npm 发布（GitHub Packages，坑）
@@ -174,6 +185,9 @@
   scoped name，所以 `publish-npm.yml` 在发布步内临时 `npm pkg set name='@javenleech/logcommenter'`。
 - 插件版本以 release tag 为唯一来源（workflow 内 `npm pkg set version` 同步），
   `vscode/package.json` 的 version 字段可能滞后，勿拿它判断 release 版本。
+  CLI 侧 MCP `serverInfo.version` 来自 CMake `project(VERSION)`（经 `LOGCOMMENTER_VERSION`
+  注入 `mcp_server.cpp`），发版时与 tag 一起改 CMakeLists.txt 这一处；插件 `clientInfo`
+  用已安装扩展的 `packageJSON.version`，不再写死。
 - npm publish 步骤曾用 `continue-on-error: true` 兜底，E404 失败被掩盖成绿门禁——已移除。
   发布步排在 VSIX attach 之后：npm 失败只红 job，不影响 VSIX 挂到 release。
   重跑时 `npm view` 预检已存在版本则跳过（幂等）；token 失效仍会红，不被跳过掩盖。

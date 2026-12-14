@@ -36,8 +36,7 @@ bool isNarrowChar(BuiltinType::Kind k) {
 // std::basic_string / basic_string_view<char|wchar_t>：可流式。
 // char8/16/32 特化不可流式（回退地址）。
 bool isStreamableStdString(const CXXRecordDecl *RD) {
-  if (!isStdRecord(RD, "basic_string") &&
-      !isStdRecord(RD, "basic_string_view"))
+  if (!isStdRecord(RD, "basic_string") && !isStdRecord(RD, "basic_string_view"))
     return false;
   const auto *CTSD = dyn_cast<ClassTemplateSpecializationDecl>(RD);
   QualType charTy = templateTypeArg(CTSD, 0);
@@ -89,16 +88,26 @@ AstFormat containerFormat(ASTContext &Ctx, const CXXRecordDecl *RD,
   out.needsSstream = true;
   out.expr = "[&]{ std::ostringstream " + os + "; " + os + " << \"[\"; bool " +
              first + " = true; for (const auto& " + e + " : " + var + ") { " +
-             "if (!" + first + ") " + os + " << \", \"; " + first + " = false; " +
-             body + " } " + os + " << \"]\"; return " + os + ".str(); }()";
+             "if (!" + first + ") " + os + " << \", \"; " + first +
+             " = false; " + body + " } " + os + " << \"]\"; return " + os +
+             ".str(); }()";
   return out;
 }
 
 bool isStdContainer(const CXXRecordDecl *RD) {
-  static const char *kContainers[] = {
-      "vector", "deque", "list", "forward_list", "array",
-      "set", "multiset", "unordered_set", "unordered_multiset",
-      "map", "multimap", "unordered_map", "unordered_multimap"};
+  static const char *kContainers[] = {"vector",
+                                      "deque",
+                                      "list",
+                                      "forward_list",
+                                      "array",
+                                      "set",
+                                      "multiset",
+                                      "unordered_set",
+                                      "unordered_multiset",
+                                      "map",
+                                      "multimap",
+                                      "unordered_map",
+                                      "unordered_multimap"};
   if (!RD || !RD->isInStdNamespace()) return false;
   const std::string n = RD->getNameAsString();
   for (const char *c : kContainers)
@@ -162,8 +171,9 @@ AstFormat formatForQualType(ASTContext &Ctx, QualType type,
     if (ED->isScoped()) {
       // scoped enum 无隐式转换：按底层类型显式 cast
       QualType under = ED->getIntegerType();
-      std::string tn = under.isNull() ? "long long"
-                                      : under.getUnqualifiedType().getAsString();
+      std::string tn = under.isNull()
+                           ? "long long"
+                           : under.getUnqualifiedType().getAsString();
       f.expr = "static_cast<" + tn + ">(" + varExpr + ")";
     } else {
       f.expr = varExpr;  // unscoped：隐式整型提升

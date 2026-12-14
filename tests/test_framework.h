@@ -40,35 +40,35 @@ inline void report(const char *file, int line, const char *msg) {
 
 }  // namespace testfw
 
-#define TEST_CASE(name)                                           \
-  static void test_##name();                                      \
-  static testfw::Reg reg_##name(#name, test_##name);              \
+#define TEST_CASE(name)                              \
+  static void test_##name();                         \
+  static testfw::Reg reg_##name(#name, test_##name); \
   static void test_##name()
 
-#define EXPECT_TRUE(cond)                                          \
-  do {                                                             \
-    ++testfw::checks();                                            \
+#define EXPECT_TRUE(cond)                                                      \
+  do {                                                                         \
+    ++testfw::checks();                                                        \
     if (!(cond)) testfw::report(__FILE__, __LINE__, "EXPECT_TRUE(" #cond ")"); \
   } while (0)
 
 #define EXPECT_FALSE(cond) EXPECT_TRUE(!(cond))
 
-#define EXPECT_EQ(a, b)                                            \
-  do {                                                             \
-    ++testfw::checks();                                            \
-    auto va = (a);                                                 \
-    auto vb = (b);                                                 \
-    if (!(va == vb))                                               \
+#define EXPECT_EQ(a, b)                                                \
+  do {                                                                 \
+    ++testfw::checks();                                                \
+    auto va = (a);                                                     \
+    auto vb = (b);                                                     \
+    if (!(va == vb))                                                   \
       testfw::report(__FILE__, __LINE__, "EXPECT_EQ(" #a ", " #b ")"); \
   } while (0)
 
 #define EXPECT_EQ_STR(a, b) EXPECT_EQ(std::string(a), std::string(b))
 
-#define EXPECT_CONTAINS(hay, needle)                               \
-  do {                                                             \
-    ++testfw::checks();                                            \
-    std::string _h = (hay), _n = (needle);                         \
-    if (_h.find(_n) == std::string::npos)                          \
-      testfw::report(__FILE__, __LINE__,                           \
-                     "EXPECT_CONTAINS(" #hay ", " #needle ")");    \
+#define EXPECT_CONTAINS(hay, needle)                            \
+  do {                                                          \
+    ++testfw::checks();                                         \
+    std::string _h = (hay), _n = (needle);                      \
+    if (_h.find(_n) == std::string::npos)                       \
+      testfw::report(__FILE__, __LINE__,                        \
+                     "EXPECT_CONTAINS(" #hay ", " #needle ")"); \
   } while (0)

@@ -17,7 +17,7 @@
 #ifdef _WIN32
 #include <process.h>  // _getpid / _spawnl
 #else
-#include <unistd.h>   // getpid / fork
+#include <unistd.h>  // getpid / fork
 #endif
 
 #include "../logengine/preamble.h"
@@ -67,7 +67,8 @@ std::string probeResourceDirUnder(const std::filesystem::path &base) {
   if (fs::exists(exact / "include" / "stddef.h", ec)) return exact.string();
   for (auto it = fs::directory_iterator(root, ec);
        !ec && it != fs::directory_iterator(); it.increment(ec))
-    if (it->is_directory(ec) && fs::exists(it->path() / "include" / "stddef.h", ec))
+    if (it->is_directory(ec) &&
+        fs::exists(it->path() / "include" / "stddef.h", ec))
       return it->path().string();
   return "";
 }
@@ -111,7 +112,7 @@ std::string findResourceDir(const std::string &exePath, std::string *err) {
 //   error            构建失败/无收益标记（同键不再重试）
 
 PchPaths pchPathsFor(const std::string &compileJson, const std::string &entry,
-                      const std::string &rd, const std::string &preamble) {
+                     const std::string &rd, const std::string &preamble) {
   std::string key;
   key.reserve(256);
   key += CLANG_VERSION_STRING;
@@ -122,8 +123,7 @@ PchPaths pchPathsFor(const std::string &compileJson, const std::string &entry,
   key += '\x1f';
   key += preamble;
   char hash[32];
-  std::snprintf(hash, sizeof hash, "%016zx",
-                std::hash<std::string>{}(key));
+  std::snprintf(hash, sizeof hash, "%016zx", std::hash<std::string>{}(key));
   PchPaths p;
   p.dir = compileJson + ".logc-pch/" + hash;
   p.header = p.dir + "/preamble.hpp";
@@ -243,8 +243,8 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
   std::string tmpDb = writeSingleEntryDb(entry);
   if (tmpDb.empty()) return false;
   std::string loadErr;
-  auto db = JSONCompilationDatabase::loadFromFile(tmpDb, loadErr,
-                                                  JSONCommandLineSyntax::AutoDetect);
+  auto db = JSONCompilationDatabase::loadFromFile(
+      tmpDb, loadErr, JSONCommandLineSyntax::AutoDetect);
   if (!db) {
     std::remove(tmpDb.c_str());
     return false;
@@ -252,14 +252,14 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
   std::vector<std::string> sources = {args.file};
   ClangTool tool(*db, sources);
   tool.clearArgumentsAdjusters();
-  std::string tmpPch =
-      pcp.pch + ".tmp" + std::to_string(
+  std::string tmpPch = pcp.pch + ".tmp" +
+                       std::to_string(
 #ifdef _WIN32
-                             static_cast<unsigned>(_getpid())
+                           static_cast<unsigned>(_getpid())
 #else
-                             static_cast<unsigned>(getpid())
+                           static_cast<unsigned>(getpid())
 #endif
-      );
+                       );
   tool.appendArgumentsAdjuster(
       [rd, &pcp, tmpPch](const CommandLineArguments &a, StringRef fn) {
         auto out = sanitizeCompileArgs(a, fn, rd, pcp.header);
@@ -273,8 +273,7 @@ bool buildPchCache(const CliArgs &args, const std::string &compileJson,
   // 后台构建：诊断全静默（子进程共享父进程的流，不能打印）；失败经 error
   // marker 文件沉淀。LOGCOMMENTER_DEBUG=1 时保留诊断便于排查。
   IgnoringDiagConsumer diags;
-  if (!std::getenv("LOGCOMMENTER_DEBUG"))
-    tool.setDiagnosticConsumer(&diags);
+  if (!std::getenv("LOGCOMMENTER_DEBUG")) tool.setDiagnosticConsumer(&diags);
   PchBuildFactory factory(tmpPch);
   int rc = tool.run(&factory);
   if (std::getenv("LOGCOMMENTER_DEBUG")) {

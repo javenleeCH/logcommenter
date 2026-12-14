@@ -13,8 +13,8 @@ namespace logc {
 namespace {
 
 bool isCommentableFile(const std::filesystem::path &p) {
-  static const char *kExts[] = {".c",   ".cc",  ".cpp", ".cxx", ".C",
-                                ".h",   ".hh",  ".hpp", ".hxx", ".inl"};
+  static const char *kExts[] = {".c", ".cc", ".cpp", ".cxx", ".C",
+                                ".h", ".hh", ".hpp", ".hxx", ".inl"};
   const std::string e = p.extension().string();
   for (const char *x : kExts)
     if (e == x) return true;

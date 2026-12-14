@@ -9,18 +9,17 @@ namespace {
 // 渲染单个 edit 对象（不含分组 file 字段）
 std::string editJson(const TextEdit &e) {
   return "{ \"range\": { \"start\": { \"line\": " +
-         std::to_string(e.start.line) + ", \"col\": " +
-         std::to_string(e.start.col) +
+         std::to_string(e.start.line) +
+         ", \"col\": " + std::to_string(e.start.col) +
          " }, \"end\": { \"line\": " + std::to_string(e.end.line) +
-         ", \"col\": " + std::to_string(e.end.col) +
-         " } }, \"text\": \"" + jsonEscape(e.text) + "\" }";
+         ", \"col\": " + std::to_string(e.end.col) + " } }, \"text\": \"" +
+         jsonEscape(e.text) + "\" }";
 }
 
 // 渲染一组文件 edits
 std::string groupJson(const std::string &file,
                       const std::vector<TextEdit> &edits) {
-  std::string out = "{ \"file\": \"" + jsonEscape(file) +
-                    "\", \"edits\": [";
+  std::string out = "{ \"file\": \"" + jsonEscape(file) + "\", \"edits\": [";
   for (size_t i = 0; i < edits.size(); ++i) {
     if (i) out += ",";
     out += "\n    " + editJson(edits[i]);

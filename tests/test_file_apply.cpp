@@ -72,8 +72,7 @@ TEST_CASE(file_apply_crlf_preserved) {
   // CRLF 文件：行尾风格保持，注入文本的 \n 也转成 CRLF
   std::string p = tmpPath("crlf.cpp");
   writeRaw(p, "int a;\r\nint b;\r\n");
-  auto r = applyEditsToFiles(
-      p, {mkEdit(1, 8, "  // t\nint x;")});
+  auto r = applyEditsToFiles(p, {mkEdit(1, 8, "  // t\nint x;")});
   EXPECT_TRUE(r.ok);
   EXPECT_EQ_STR(readRaw(p), "int a;  // t\r\nint x;\r\nint b;\r\n");
   cleanup({p});

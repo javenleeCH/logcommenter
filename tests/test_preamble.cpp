@@ -8,7 +8,7 @@ using namespace logc;
 TEST_CASE(preamble_directives_and_code_blanked) {
   // 指令层模型：代码行置空占位（行号一致），中后部 include 保留
   std::string src =
-      "#define A 1\n"          // 1 指令
+      "#define A 1\n"           // 1 指令
       "#include <vector>\n"     // 2 指令
       "int x = 42;\n"           // 3 代码 → 空
       "VULKAN_STORAGE_MACRO\n"  // 4 代码 → 空
@@ -25,13 +25,12 @@ TEST_CASE(preamble_no_include_returns_empty) {
 }
 
 TEST_CASE(preamble_comments_and_blank_kept) {
-  std::string src =
-      "// line comment\n"
-      "\n"
-      "/* block start\n"
-      "   block body\n"
-      "*/\n"
-      "#include <a>\n";
+  std::string src = "// line comment\n"
+                    "\n"
+                    "/* block start\n"
+                    "   block body\n"
+                    "*/\n"
+                    "#include <a>\n";
   auto p = extractPreamble(src);
   EXPECT_EQ_STR(p, src);
 }
@@ -65,16 +64,15 @@ TEST_CASE(preamble_string_literal_with_comment_marker) {
 
 TEST_CASE(preamble_vkdemo_shape) {
   // vkdemo main.cpp 形态：第 15 行宏存储声明截断纯前缀，指令层仍覆盖后续 include
-  std::string src =
-      "#define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC 1\n"
-      "#include <vulkan/vulkan.hpp>\n"
-      "#include <GLFW/glfw3.h>\n"
-      "#define GLM_FORCE_RADIANS\n"
-      "#include <glm/glm.hpp>\n"
-      "VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE\n"
-      "#include <iostream>\n"
-      "#include <vector>\n"
-      "const uint32_t WIDTH = 800;\n";
+  std::string src = "#define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC 1\n"
+                    "#include <vulkan/vulkan.hpp>\n"
+                    "#include <GLFW/glfw3.h>\n"
+                    "#define GLM_FORCE_RADIANS\n"
+                    "#include <glm/glm.hpp>\n"
+                    "VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE\n"
+                    "#include <iostream>\n"
+                    "#include <vector>\n"
+                    "const uint32_t WIDTH = 800;\n";
   auto p = extractPreamble(src);
   EXPECT_EQ_STR(p, "#define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC 1\n"
                    "#include <vulkan/vulkan.hpp>\n"

@@ -46,12 +46,11 @@ struct PhaseTimer {
 extern PhaseTimer *g_timer;
 
 struct PchPaths {
-  std::string dir;         // <compileJson>.logc-pch/<hash>
-  std::string header;      // dir/preamble.hpp
-  std::string pch;         // dir/preamble.hpp.pch
-  std::string errorMarker; // dir/error
+  std::string dir;          // <compileJson>.logc-pch/<hash>
+  std::string header;       // dir/preamble.hpp
+  std::string pch;          // dir/preamble.hpp.pch
+  std::string errorMarker;  // dir/error
 };
-
 
 std::string readAllBytes(const std::string &path);
 std::string writeSingleEntryDb(const std::string &entryJson);
@@ -103,8 +102,7 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
 struct EngineSession;
 bool runSessionEngine(EngineSession &S, const CliArgs &args,
                       const std::string &compileJson,
-                      const std::string &exePath,
-                      std::vector<TextEdit> *edits, std::string *err,
-                      std::string *warn);
+                      const std::string &exePath, std::vector<TextEdit> *edits,
+                      std::string *err, std::string *warn);
 
 }  // namespace logc

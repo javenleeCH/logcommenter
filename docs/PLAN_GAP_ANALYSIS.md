@@ -1,5 +1,175 @@
 # logcommenter 规划 vs 现状差距分析
 
+> **说明**：本文为 2026-11 历史快照（文末“历史快照”一节为原文，未改动，其中多数条目已修复）；下方“现状复核”为 2026-12-14 的复核结果，“本次复核新发现的差距”为本次复核新增的问题。阅读时请以这两节为准。
+
+## 现状复核（2026-12-14）
+
+复核基线与口径：
+
+- 基线：分支 `polish-d1-d4`，HEAD `483c265`。对照 `src/`、`tests/`、`tools/`、`vscode/`、`.github/workflows/`、`README.md`、`AGENTS.md`、`docs/PRODUCT_TECH_PLAN.md`。
+- 口径：只读核对，未执行构建与测试；结论来自代码阅读与仓库内既有单测 / E2E 断言。行号均指上述 HEAD；`docs/PRODUCT_TECH_PLAN.md` 的行号指本次修改前的版本（该文件本次同步修正了事实漂移，行号已偏移）。
+- `vscode/src/extension.ts` 在工作区有未提交的重构（抽出 `cliPath.ts` / `discovery.ts` 并新增对应单测）；涉及该文件的结论按 HEAD 行号给出，重构的影响在 E3 单独说明。
+
+### 结论总览
+
+| 编号 | 结论 | 依据（摘要） |
+|---|---|---|
+| P1 | 已关闭 | 类内 friend 声明 + 主文件非 inline 定义、逐成员打印（`engine_match.cpp:236-278, 386-413, 737-777`） |
+| P2 | 已关闭 | AST 类型分类 + 容器内容打印（`type_format.cpp:58-95`） |
+| P3 | 已关闭 | 插件整行选区不传 `--var`，CLI 整行兜底（`extension.ts:84-102, 438-443`；`engine_match.cpp:780-809`） |
+| P4 | 已关闭 | `--position` 优先于 `--var`（`engine_match.cpp:347-354, 587-599`） |
+| P5 | 部分关闭 | 条目缺失已降级；db 不可读 / 解析失败仍报错退出 1 |
+| P6 | 已关闭（索引侧） | 分块流式扫描 + 性能门禁（`compile_index.cpp:54-200`；`ci.yml:46-52`）；内存峰值见 N1，解析侧 NFR 见 N8 |
+| P7 | 仍开放 | 无文件大小 / 耗时阈值与提示 |
+| P8 | 已关闭 | `--comment` / `--strip` 目录递归批量（`ops.cpp:26-153`） |
+| P9 | 部分关闭 | `--strip` 闭环已落地；无显式回退命令，friend 注入不可由工具撤销 |
+| P10 | 已关闭 | 地址兜底带类型名（`engine_match.cpp:428-435`） |
+| P11 | 已关闭 | `--marker` / `--template` + 插件配置项 |
+| P12 | 已关闭（本次补正示例） | 参数名与 1-based 已改；示例插入点本次修正 |
+| P13 | 已关闭（本次补记） | `--write` 已在规划 §3.3 补记 |
+| E1 | 已关闭 | `tools/bench_big_cc.py` + CI core job（Linux） |
+| E2 | 已关闭 | B 组 E2E 双平台（`ci.yml:76-93, 177-180`） |
+| E3 | 部分关闭 | `protocol` / `mcp` 有单测；`extension.ts` 仍无 |
+| E4 | 已关闭 | README 测试统计 101 / 320 与实测一致，范围与演进方向已更新 |
+| E5 | 仍开放 | release 矩阵仍只有 Linux / Windows |
+| E6 | 仍开放 | `vscode/package.json` 仍为 0.3.0；版本源变多，见 N3 |
+| E7 | 仍开放 | CI / E2E 仍绑定 `sample.cpp` 等 fixture 行号 |
+| C1 | 本地已关闭 | 本地均为 23.1.3；飞书侧本次无法核实 |
+| C2 | 已关闭 | 同 P1 |
+| C3 | 已关闭 | 同 P6 |
+| C4 | 已关闭 | AGENTS 已改写，`alreadyObserved()` + 回环 E2E |
+| C5 | 已关闭（本次补正示例） | 同 P12 |
+| C6 | 已关闭 | `--compile-commands`（`c68b582`） |
+| C7 | 已关闭 | 同 P10 |
+| C8 | 已关闭（本次修正） | 规划 §3.2 / §6.1 的 “mtime / hash” 已改为 mtime + size |
+
+### 产品能力（P1–P13）
+
+**P1 已关闭。**
+
+- 实现：`src/clang/engine_match.cpp:236-242` 类内只注入 `friend std::ostream& operator<<(std::ostream&, const T&);` 声明；`:247-278` 非 inline 定义逐成员打印（可流式成员取值，其余 `名字(类型)@地址`，位域跳过）；`:386-413` 需显式 `--friend`，跳过模板类与类内已有 `operator<<`，并用 `SM.isInSystemHeader` + `C_User` 排除第三方 / 系统头；`:737-777` 声明 edit 落到类所在头文件、定义追加到主文件末尾。
+- 提交：`78d2b2d`（按本报告修复）、`a0c7e17`（文档对齐）。回归：`tools/e2e_bgroup.py:134-166`（B：跨文件数组、声明以 `;` 结尾且不含 `{` / `inline`、定义读 `_v.level`）、`:186-196`（D 幂等）。
+- 残留：定义只写在当前主文件，其他 TU 只见到声明（`README.md:253`）；`src/logengine/args.h:26-27` 注释仍写 “inline friend”（见 N5）。
+
+**P2 已关闭。** `src/clang/type_format.cpp:111-220` 按 `QualType` 分类；`:58-95` 容器（vector / deque / list / forward_list / array / set 系 / map 系）生成 range-for IIFE 内容打印，嵌套上限 2（`:13`）；`src/clang/engine_match.cpp:378-385` 引擎侧只走 AST 分类 + `operator<<` 实查，`:459, :778-779` 缺 `<sstream>` 时补 include。提交 `1c8b4cc`；回归 `tools/e2e_bgroup.py:315-364`（J）。
+
+**P3 已关闭。** 插件 `vscode/src/extension.ts:84-102` 整行 / 跨行选区返回 `lineOnly` 且 `name` 为空，`:438-443` 仅在拿到标识符时传 `--var`、`--position` 始终传；CLI `src/clang/engine_match.cpp:780-809` 在无任何 edit 且有 position 时在选中行行首插 `[obs] line N`（空行 / 已注入跳过）。提交 `78d2b2d`；回归 `tools/e2e_bgroup.py:241-246`。
+
+**P4 已关闭。** `src/clang/engine_match.cpp:587-599` positions 非空即走位置模式（匹配全部引用 + 声明，回调按位置过滤，`--var` 不参与）；`:347-354` 先位置过滤再 canonical decl 去重。回归 `tools/e2e_bgroup.py:233-239`（`--var imageCount --position 11:14` 只产出 1 条）。
+
+**P5 部分关闭。**
+
+- 已关闭：`src/clang/engine_clang.cpp:389-398` 条目缺失不再报错，写 `warn`；`:203-325` `templateFallback` 产出模板日志（inject 地址形式 / 整行标记，comment 逐行加 `// `，`--friend` 忽略并提示）；`:329-361` 多目标降级；`src/main.cpp:118-119` 提示走 stderr、退出码 0。提交 `78d2b2d`；回归 `tools/e2e_bgroup.py:296-313`（I）。
+- 仍开放：`compile_commands.json` 不存在 / 不可读时 `src/logengine/compile_index.cpp:56-60` → `src/clang/engine_clang.cpp:379-384` → `src/main.cpp:114-117` 报错退出 1；条目存在但解析失败（参数过期、缺头文件）时 `src/clang/engine_clang.cpp:463-480` 同样退出 1（会话路径 `src/clang/engine_session.cpp:269-287` 只回退 ClangTool，不走文本降级）。规划 §6.1 该风险项写的是“编译参数缺失 / 变更 → 解析失败或参数过期”。
+
+**P6 已关闭（索引侧）。** `src/logengine/compile_index.cpp:54-200` 256KB 分块流式状态机，`:292-317` `build()` 不再整载；查询 `:328-378` seek+read 单条。单测 `tests/test_compile_index.cpp:291-316`（跨块边界）。门禁：`.github/workflows/ci.yml:46-52`（core job Linux）+ `tools/bench_big_cc.py:37-47`（冷扫 ≤60s、save / load ≤15s、单条定位 ≤5ms、峰值 RSS ≤512MB）。提交 `78d2b2d`、`1c8b4cc`。内存峰值残留见 N1；“右键 ≤1–2 秒”在解析侧的情况见 N8。
+
+**P7 仍开放。** `src/` 全仓没有文件大小 / 耗时阈值判断或提示（`file_size` 只出现在 AST 缓存键 `src/clang/engine_session.cpp:148` 与 PCH 调试输出 `src/clang/engine_pch.cpp:286`）；只有 PCH（`src/clang/engine_pch.cpp`）与 MCP AST 缓存（`src/clang/engine_session.cpp`）两条加速路径。插件侧只有超时：CLI 20s（`vscode/src/extension.ts:28`）、MCP 请求 60s（`vscode/src/mcp.ts:236`）。
+
+**P8 已关闭。** `src/main.cpp:94, :101`；`src/clang/ops.cpp:26-42` 递归枚举（跳过隐藏目录与 `node_modules`、排序）、`:46-109` `--comment` 目录批量（有条目走 AST、无条目走文本降级；单文件失败只警告，全失败才退出 1；跨文件数组）、`:111-153` `--strip` 目录批量。回归 `tools/e2e_bgroup.py:388-421`（L）、`:423-495`（M）。
+
+**P9 部分关闭。**
+
+- 已关闭：`src/logengine/strip.cpp:47-109` 按 `"[obs]` / `// [obs-auto]` 约定整行删除（同行尾随代码连接删除），与 `--inject` 构成闭环；插件命令 `logcommenter.strip`（`vscode/package.json:39-42, 62-65, 67-73`；`vscode/src/extension.ts:504-541`，目录递归带模态确认）。回归 `tools/e2e_bgroup.py:423-495`（M）、`tools/e2e_mcp.py:202-240`（P6）。
+- 仍开放：没有显式“撤销 / 回退”命令；friend 注入的声明与定义 `--strip` 不动（`src/logengine/strip.cpp:73-75` 只认两个标记；`vscode/src/extension.ts:521-522` 提示“friend 注入不受影响”），误注入只能靠编辑器 undo。
+
+**P10 已关闭。** `src/clang/engine_match.cpp:428-435` 地址兜底文本含 `" type=" + 类型名`；friend 定义的成员兜底同样带类型名（`:270-272`）。提交 `78d2b2d`。
+
+**P11 已关闭。** CLI `src/logengine/args.cpp:77-86`（`--marker` / `--template`）；插件 `vscode/package.json:88-97`（`logcommenter.marker` / `logcommenter.template`），`vscode/src/extension.ts:445-447, 472-473`；MCP `src/clang/mcp_server.cpp:73-74, 83`；模板渲染 `src/logengine/format_table.cpp:125-152`。回归 `tools/e2e_bgroup.py:366-386`（K）、`:497-534`（N）。提交 `1c8b4cc`、`16d0433`。规划 §6.2 仍把它们列为未决事项，本次已在 `docs/PRODUCT_TECH_PLAN.md` 标注落地情况。
+
+**P12 已关闭（本次补正示例）。** 参数名与列基准已由 `c68b582` 改为 `--compile-commands` 与 1-based（`docs/PRODUCT_TECH_PLAN.md:73, 80-81`）。但示例的插入点（行首 col 1、文本以 `\n` 结尾）与实现不符：变量命中时插在声明语句之后的行尾，col = 行长 + 1、文本以 `\n` 开头（`src/clang/engine_match.cpp:436-458, 491-492`）；col 1 + 尾换行只出现在整行兜底且文本是 `[obs] line N`（`:800-806`）。本次已把示例改成实现真实形态。
+
+**P13 已关闭（本次补记）。** `src/main.cpp:120-128`（`--write` 落盘、stdout 仍出 JSON、写失败退出 1）、`src/logengine/file_apply.cpp:73-193`（按 file 分组、BOM / CRLF 保持、纯插入与区间替换）。提交 `b253390`。原差距是“方案文档未记录该扩展”，本次已在 `docs/PRODUCT_TECH_PLAN.md` §3.3 补记。
+
+### 工程质量 / 发布（E1–E7）
+
+**E1 已关闭。** `.github/workflows/ci.yml:46-52`；`tools/bench_big_cc.py:37-47`；`tools/bench_index.cpp`；`CMakeLists.txt:50-55`（`logcommenter_bench`）。提交 `1c8b4cc`。门禁只在 Linux core job 跑。
+
+**E2 已关闭。** `.github/workflows/ci.yml:76-93`（ast job 矩阵 ubuntu + windows）、`:177-180`（B 组双平台）；`tools/e2e_bgroup.py:39-61`（clang++ 解析顺序）。提交 `2bb96d5`；`d072679`、`d3e4d72`、`483c265` 修 Windows 绿门禁。
+
+**E3 部分关闭。** CI 跑 `node --test dist/test/*.test.js`（`.github/workflows/ci.yml:69-71`），覆盖 `vscode/test/protocol.test.ts`（7 个用例：字节列↔UTF-16、跨文件数组、`editPositions`）与 `vscode/test/mcp.test.ts`（21 个 `test()`：20 个纯逻辑——行分帧、id 路由、CLI args→tool 换算、结果解析——加 1 个默认 skip 的集成冒烟）。`vscode/src/extension.ts` 本身仍无单测：CLI 路径解析（`:115-130`）、compile_commands 探测（`:226-249`）、`applyEdits`（`:390-412`）、自动下载（`:192-220`）都在该文件里且直接依赖 vscode。工作区未提交的重构把前两项抽到 `vscode/src/cliPath.ts` / `vscode/src/discovery.ts` 并新增 `cliPath.test.ts`（11 个用例）/ `discovery.test.ts`（9 个用例），行为声明“与旧实现完全一致”（未找到时仍抛错）；落地后剩余范围只有 `applyEdits` 与命令编排。
+
+**E4 已关闭。** `README.md:208`（“101 cases / 320 checks” 与 `tests/` 实测一致：101 个 `TEST_CASE`、320 处 `EXPECT_*`）、`:73`（支持范围已含形参 / 全局变量 / `--friend`）、`:250-254`（演进方向已把插件列为已实现）。提交 `c68b582`、`a0c7e17`。
+
+**E5 仍开放。** `.github/workflows/release.yml:20-33` 矩阵仍只有 ubuntu / windows；`README.md:241`（macOS 暂不支持）；插件自动下载仅 win32 / linux（`vscode/src/extension.ts:195-197`；工作区 `vscode/src/cliPath.ts:81-90`）。core job 含 macOS（`.github/workflows/ci.yml:22-24`）但没有 macOS release。
+
+**E6 仍开放（版本源变多，见 N3）。** `vscode/package.json:5` 仍为 `0.3.0`；发布时由 workflow 按 tag 同步（`.github/workflows/publish-npm.yml:55-65`、`.github/workflows/publish-vsmp.yml:58-68`）；`AGENTS.md:175-176` 已记录该坑。`src/clang/mcp_server.cpp:19` 的 `kServerVersion` 需手工同步（`91d31f8`）。
+
+**E7 仍开放。** `.github/workflows/ci.yml:157-171`（`--position 10:8`、`14:12` 绑定 `src/sample.cpp:10, 14`）；`tools/e2e_mcp.py:185-189`（`10:8`、`11:10`）；`tools/e2e_bgroup.py:225-246`（`tests/e2e/noise_sample.cpp:11`、`--position 11:1` 绑定 `tests/e2e/friend_sample.cpp:11`）。`AGENTS.md:166-167` 只记录了 sample.cpp 部分。
+
+### 文档与代码冲突（C1–C8）
+
+**C1 本地已关闭，飞书侧无法核实。** 本地均为 23.1.3：`docs/PRODUCT_TECH_PLAN.md:37`、`tools/fetch_llvm.sh:12`、`.github/workflows/toolchain.yml:25`、`README.md:158`（提交 `ec44142`）。飞书文档是外部链接，本次未访问；`AGENTS.md:140` 称两份已同步。
+
+**C2 已关闭。** 同 P1；`README.md:45-48, 253`、`AGENTS.md:138-139` 与实现一致。
+
+**C3 已关闭。** 同 P6。
+
+**C4 已关闭。** `AGENTS.md:133-137` 已改为“跨调用由 `alreadyObserved()` 实现”；`src/clang/engine_match.cpp:453-455, 514-522`；`tools/e2e_apply_check.py:60-63`；`tools/e2e_bgroup.py:186-196`。提交 `ec44142`、`c68b582`。
+
+**C5 已关闭（本次补正示例）。** 同 P12。
+
+**C6 已关闭。** `docs/PRODUCT_TECH_PLAN.md:73`；提交 `c68b582`。
+
+**C7 已关闭。** 同 P10。
+
+**C8 已关闭（本次修正）。** 规划 §3.2 / §6.1 原写 “mtime / hash”；实现是 mtime + size 双检（`src/logengine/compile_index.cpp:498-505`，记录于 `:297-302`；回归 `tests/test_compile_index.cpp:127-153`）。本次已改 `docs/PRODUCT_TECH_PLAN.md`。
+
+### 复核后仍开放的条目
+
+- P5（部分）：db 不可读 / 解析失败不降级。
+- P7：超大文件无降级提示。
+- P9（部分）：无显式回退命令，friend 注入不可由工具撤销。
+- E3（部分）：`extension.ts` 无单测。
+- E5：macOS 无 release。
+- E6：版本源漂移。
+- E7：E2E 与 fixture 行号耦合。
+
+## 本次复核新发现的差距
+
+只列本次核实过的问题；证据行号同复核基线。
+
+**N1. 索引构建的内存峰值仍与条目数同量级（中）**
+
+`build()` 先把全部条目的 `file` / `directory` 字符串攒进 `std::vector<FileEntry>`（`src/logengine/compile_index.cpp:294-313`），再落 `idx_` 与 `norm_` 两张 `std::map`（`src/logengine/compile_index.h:64-65`，`norm_` 每条 1–2 个键）。`README.md:106` 的实测是 300MB / 50 万条 db 峰值 RSS 410MB，门禁上限 512MB（`tools/bench_big_cc.py:42`）——上限高于 db 本身。规划 §3.2 的“内存可忽略”仍不成立，只是从“与文件大小同量级”变成“与条目数同量级”（本次已把规划措辞改准）。
+
+**N2. 插件层找不到 compile_commands.json 时直接报错，CLI 降级在插件侧不可达（中）**
+
+`vscode/src/extension.ts:226-249` 向上探测到根仍无 `compile_commands.json` 时抛错，`inject` / `comment` 的 catch 只弹错误（`:461-464`、`:495-498`），不会调用 CLI——而 CLI 对“db 文件不存在”本身也不降级（见 P5）。用户必须先配置 `logcommenter.compileCommands` 且指向一个可读的 db，才能用上“条目缺失 → 模板日志”的降级。工作区重构后的 `vscode/src/discovery.ts:64-66` 行为一致（仍抛 `CompileCommandsNotFoundError`）。
+
+**N3. 版本号三处硬编码且互不一致（低中）**
+
+`vscode/package.json:5` = `0.3.0`、`src/clang/mcp_server.cpp:19` `kServerVersion = "0.5.0"`、`vscode/src/mcp.ts:344` clientInfo `version: '0.4.0'`；`contrib/scoop/logcommenter.json:2` 已跟到 `0.5.0`；`CMakeLists.txt:3` 的 `project()` 未设 `VERSION`。发布链路只同步 package.json（`.github/workflows/publish-npm.yml:55-65`、`.github/workflows/publish-vsmp.yml:58-68`），`mcp_server.cpp` 靠手工改（`91d31f8`）。
+
+**N4. `format_table` 的字符串启发式已无生产调用方（低）**
+
+`src/logengine/format_table.cpp:59-123` 的 `isPrimitiveStreamable` / `formatForType` 全仓引用只有自身定义与 `tests/test_format_table.cpp`（24 处 `formatForType` 调用）；引擎走 `formatForQualType`（`src/clang/engine_match.cpp:378`），文本降级直接用地址形式（`src/clang/engine_clang.cpp:290-295`）。`AGENTS.md:131-132` 称它“保留给无 AST 路径与 operator<< 拼写近似”——实际无 AST 路径也不用，只有 `simplifyType` 仍被 `operator<<` 实查用到（`src/clang/engine_match.cpp:204`）。
+
+**N5. 代码 / 测试注释与实现漂移（低）**
+
+- `src/logengine/args.h:26-27`：`friend_` 注释仍写“注入 inline friend operator<<”，实现已是类内声明 + 主文件非 inline 定义。
+- `src/clang/engine_clang.cpp:77-85`：`findResourceDir` 的探测顺序注释只剩 3 步且挂在 `sanitizeCompileArgs` 头上；实现已搬到 `src/clang/engine_pch.cpp:75-103`（4 步，含逐级向上探测 `.toolchain`）。
+- `tests/test_compile_index.cpp:318-319`：注释仍说 `#logc-idx-v2` / “v2 缓存”，缓存格式已是 v4（`src/logengine/compile_index.cpp:386, 416`）。
+- `tests/e2e/friend_sample.cpp:6`：称“布局行号与 tools/e2e_bgroup.py 无强耦合”，但 `tools/e2e_bgroup.py:242-243` 用了 `--position 11:1`。
+
+**N6. 多位置整行兜底会被“任一位置命中”整体放弃（低）**
+
+`src/clang/engine_match.cpp:786-787` 的整行兜底只在 `edits->empty()` 时触发；MCP `positions[]` 中未落在变量 token 上的位置，在同批其他位置命中时静默无产出。CLI / 插件的单位置调用不受影响。
+
+**N7. E2E 整行场景不再模拟插件的真实调用形态（低）**
+
+`tools/e2e_bgroup.py:241-243` 以 `--var "  Gadget g;" --position 11:1` 模拟“插件会把整行文本当 `--var` 传”；插件自 `78d2b2d` 起整行选区不再传 `--var`（`vscode/src/extension.ts:438-439`）。场景仍覆盖“位置未命中 → 整行兜底”，但注释与调用形态已过期。
+
+**N8. “右键响应 ≤ 1–2 秒”在重模板 TU 上未达成（中；依据 README 自述实测，本次未复测）**
+
+`README.md:224-225`：单文件 inject 1.3–1.8s（GrPipeline.cpp，无 PCH 命中）、pybind11 TU 冷解析 7.7s；`README.md:231`：20 个 TU 抽样 0.6–2.3s（中位 1.15s，无 PCH 命中）；`README.md:118`：Vulkan 工程冷 8.3s → 暖 2.7s。缓解手段（PCH、MCP AST 缓存）已落地，但首次 / 未命中仍超出 `docs/PRODUCT_TECH_PLAN.md:35` 的 NFR。
+
+**N9. MCP `inject` 的 schema 暴露了未使用的 `marker` 参数（低）**
+
+`src/clang/mcp_server.cpp:73` 把 `marker` 列入 `inject` 的入参，`dispatchTool` 对所有 tool 都写入 `a.marker`（`:141-143`），但 inject 路径不读它（只有 comment 用：`src/clang/engine_match.cpp:176`、`src/clang/engine_clang.cpp:234`）。
+
+## 历史快照（2026-11 原文）
+
 > 分析对象：飞书文档「logcommenter 产品技术规划文档」（https://my.feishu.cn/docx/BQNIdO5uToEvLJxrPj6cu9rFnNg，revision 4）与仓库内 `docs/PRODUCT_TECH_PLAN.md`，对照 `src/logengine`、`src/clang`、`src/main.cpp`、`tests`、`vscode/`、`.github/workflows`、`tools/`、`AGENTS.md`、`README.md`。
 > 性质：只读核对，未修改代码、未执行构建。以下结论均基于已读取的文件内容与 git 历史。
 

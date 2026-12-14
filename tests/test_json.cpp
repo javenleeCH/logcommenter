@@ -26,11 +26,11 @@ TEST_CASE(json_parse_scalars) {
 TEST_CASE(json_parse_nested_and_access) {
   JsonValue v;
   std::string err;
-  EXPECT_TRUE(jsonParse(
-      "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
-      "\"params\":{\"name\":\"inject\",\"arguments\":"
-      "{\"file\":\"a.cpp\",\"vars\":[\"x\",\"y\"],\"write\":true}}}",
-      &v, &err));
+  EXPECT_TRUE(
+      jsonParse("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"inject\",\"arguments\":"
+                "{\"file\":\"a.cpp\",\"vars\":[\"x\",\"y\"],\"write\":true}}}",
+                &v, &err));
   EXPECT_TRUE(v.isObject());
   EXPECT_EQ(v.find("method")->asString(), std::string("tools/call"));
   EXPECT_EQ(v.find("id")->asNumber(), 7.0);
@@ -98,10 +98,10 @@ TEST_CASE(json_malformed_rejected) {
   EXPECT_TRUE(!jsonParse("{\"a\":1} trailing", &v, &err));
   EXPECT_TRUE(!jsonParse("\"unterminated", &v, &err));
   EXPECT_TRUE(!jsonParse("\"bad\\x\"", &v, &err));
-  EXPECT_TRUE(!jsonParse("\"\\ud800\"", &v, &err));      // 孤立高代理
-  EXPECT_TRUE(!jsonParse("\"\\udc00\"", &v, &err));      // 孤立低代理
+  EXPECT_TRUE(!jsonParse("\"\\ud800\"", &v, &err));         // 孤立高代理
+  EXPECT_TRUE(!jsonParse("\"\\udc00\"", &v, &err));         // 孤立低代理
   EXPECT_TRUE(!jsonParse("\"\\ud800\\u0041\"", &v, &err));  // 高代理后非低代理
-  EXPECT_TRUE(!jsonParse("01", &v, &err));               // 前导零
+  EXPECT_TRUE(!jsonParse("01", &v, &err));                  // 前导零
   EXPECT_TRUE(!jsonParse("+1", &v, &err));
   EXPECT_TRUE(!jsonParse("1.", &v, &err));
   EXPECT_TRUE(!jsonParse("tru", &v, &err));

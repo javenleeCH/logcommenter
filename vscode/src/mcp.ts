@@ -223,6 +223,9 @@ export function parseToolResult(result: unknown): ToolOutcome {
 
 export interface McpStartOptions {
   bin: string;
+  // initialize 的 clientInfo.version（extension 传已安装扩展的 packageJSON.version；
+  // 不传时为 0.0.0-dev）
+  clientVersion?: string;
   // 请求超时（冷解析重 TU 可能 >20s，默认 60s）
   requestTimeoutMs?: number;
   // 握手超时（进程启动 + initialize，正常毫秒级）
@@ -249,6 +252,7 @@ export class McpClient {
   private closed: Promise<void>;
   private requestTimeoutMs: number;
   private handshakeTimeoutMs: number;
+  private clientVersion: string;
   private onLog?: (line: string) => void;
   private onExit?: (code: number | null) => void;
 
@@ -283,6 +287,7 @@ export class McpClient {
   private constructor(opts: McpStartOptions) {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.clientVersion = opts.clientVersion ?? '0.0.0-dev';
     this.onLog = opts.onLog;
     this.onExit = opts.onExit;
     this.proc = spawn(opts.bin, ['--mcp'], {
@@ -341,7 +346,7 @@ export class McpClient {
     const result = await this.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'logcommenter-vscode', version: '0.4.0' }
+      clientInfo: { name: 'logcommenter-vscode', version: this.clientVersion }
     }, this.handshakeTimeoutMs) as { serverInfo?: { name?: string } } | null;
     if (!result || result.serverInfo?.name !== 'logcommenter') {
       throw new McpError('MCP 握手响应异常（serverInfo 不符）');

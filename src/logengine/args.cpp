@@ -50,21 +50,34 @@ CliArgs parseArgs(int argc, const char **argv) {
       ++i;
       return true;
     };
-    if (arg == "--inject" || arg == "--action" && (argc > i + 1 &&
-        std::string(argv[i + 1]) == "inject" && (++i, true))) {
+    if (arg == "--inject" ||
+        arg == "--action" &&
+            (argc > i + 1 && std::string(argv[i + 1]) == "inject" &&
+             (++i, true))) {
       a.action = Action::kInject;
-    } else if (arg == "--comment" || arg == "--action" && (argc > i + 1 &&
-               std::string(argv[i + 1]) == "comment" && (++i, true))) {
+    } else if (arg == "--comment" ||
+               arg == "--action" &&
+                   (argc > i + 1 && std::string(argv[i + 1]) == "comment" &&
+                    (++i, true))) {
       a.action = Action::kComment;
     } else if (arg == "--strip") {
       a.action = Action::kStrip;
     } else if (arg == "--file") {
-      if (!next("--file", &a.file)) { a.error = "--file requires a path"; return a; }
+      if (!next("--file", &a.file)) {
+        a.error = "--file requires a path";
+        return a;
+      }
     } else if (arg == "--var") {
-      if (!next("--var", &a.var)) { a.error = "--var requires a name"; return a; }
+      if (!next("--var", &a.var)) {
+        a.error = "--var requires a name";
+        return a;
+      }
     } else if (arg == "--position") {
       std::string p;
-      if (!next("--position", &p)) { a.error = "--position requires line:col"; return a; }
+      if (!next("--position", &p)) {
+        a.error = "--position requires line:col";
+        return a;
+      }
       if (!parsePosition(p, &a.line, &a.col)) {
         a.error = "invalid --position: " + p;
         return a;
@@ -105,8 +118,8 @@ CliArgs parseArgs(int argc, const char **argv) {
   return a;
 }
 
-std::vector<std::string> stripSourceFileArg(const std::vector<std::string> &args,
-                                            const std::string &sourceFile) {
+std::vector<std::string> stripSourceFileArg(
+    const std::vector<std::string> &args, const std::string &sourceFile) {
   std::string fn = normSlash(sourceFile);
   std::string fnBase = baseName(fn);
   std::vector<std::string> out;
@@ -117,8 +130,8 @@ std::vector<std::string> stripSourceFileArg(const std::vector<std::string> &args
     // "归一相等或文件名相同"即视为重复源文件：**保留一个**（Clang 必须要有输入文件），
     // 其余副本剥离。若 command 里只有一个源文件则原样保留。
     std::string na = normSlash(a);
-    bool match = !fn.empty() && isSourceFile(a) &&
-                 (na == fn || baseName(na) == fnBase);
+    bool match =
+        !fn.empty() && isSourceFile(a) && (na == fn || baseName(na) == fnBase);
     if (match && keptSource) continue;  // 多余的源文件副本 → 剥离
     if (match) keptSource = true;
     out.push_back(a);

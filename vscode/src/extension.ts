@@ -24,11 +24,13 @@ import { byteColToUtf16, utf16ColToByte, normalizeGroups, EditGroup } from './pr
 import {
   McpClient, McpError, McpSpawnError, McpUnsupportedError, cliArgsToToolCall
 } from './mcp';
+import { findCompileCommands, compileCommandsCacheKey } from './discovery';
+import {
+  CliResolution, globalStorageCliDir, globalStorageCliBin, resolveCliPath,
+  releaseAssetName, releaseAssetUrl, extractZipCommand, shouldAutoDownload
+} from './cliPath';
 
 const CLI_TIMEOUT_MS = 20000;
-// CLI 自动下载：GitHub release latest 的固定 asset 名（见 .github/workflows/release.yml）
-const RELEASE_BASE =
-  'https://github.com/javenleeCH/logcommenter/releases/latest/download/';
 
 let channel: vscode.OutputChannel | undefined;
 let _context: vscode.ExtensionContext | undefined;
@@ -105,28 +107,16 @@ function resolveTarget(editor: vscode.TextEditor): Target {
 // CLI 执行与路径定位
 // ---------------------------------------------------------------------------
 
-interface CliResolved {
-  // 实际交给 execFile 的命令（绝对路径或 PATH 裸名）
-  bin: string;
-  // 配置显式指定的解析后绝对路径；空 = 走 PATH fallback
-  configuredPath?: string;
-}
-
-function resolveCli(rootDir: string | undefined): CliResolved {
+// 路径解析规则见 cliPath.ts（纯逻辑，有单测）；这里只把 vscode 配置/上下文喂进去
+function resolveCli(rootDir: string | undefined): CliResolution {
   const cfg = vscode.workspace.getConfiguration('logcommenter');
-  let p = (cfg.get<string>('cliPath', '') || '').trim();
-  if (!p) {
-    // 已自动下载过的 CLI 优先于 PATH（版本随 release 更新，行为可预期）
-    const auto = autoCliBin();
-    if (fs.existsSync(auto)) return { bin: auto };
-    // Windows 下 CreateProcess 不展开 PATHEXT，裸名直接给 .exe；其他平台给可执行名
-    const fallback = process.platform === 'win32' ? 'logcommenter.exe' : 'logcommenter';
-    return { bin: fallback };
-  }
-  let abs = p;
-  // 相对路径按 workspace 根解析（execFile 不带 shell，否则按 VSCode 进程 cwd 查找，易 ENOENT）
-  if (!path.isAbsolute(abs) && rootDir) abs = path.resolve(rootDir, abs);
-  return { bin: abs, configuredPath: abs };
+  return resolveCliPath({
+    configured: cfg.get<string>('cliPath', ''),
+    workspaceRoot: rootDir,
+    globalStoragePath: context().globalStorageUri.fsPath,
+    platform: process.platform,
+    exists: fs.existsSync
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -134,12 +124,11 @@ function resolveCli(rootDir: string | undefined): CliResolved {
 // ---------------------------------------------------------------------------
 
 function autoCliDir(): string {
-  return path.join(context().globalStorageUri.fsPath, 'cli');
+  return globalStorageCliDir(context().globalStorageUri.fsPath);
 }
 
 function autoCliBin(): string {
-  return path.join(autoCliDir(),
-    process.platform === 'win32' ? 'logcommenter.exe' : 'logcommenter');
+  return globalStorageCliBin(context().globalStorageUri.fsPath, process.platform);
 }
 
 function downloadFile(url: string, dest: string, redirects = 0): Promise<void> {
@@ -167,19 +156,8 @@ function downloadFile(url: string, dest: string, redirects = 0): Promise<void> {
 
 function extractZip(zip: string, dest: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    let cmd: string;
-    let args: string[];
-    if (process.platform === 'win32') {
-      // Windows release zip 由 Compress-Archive 打包（条目反斜杠分隔），
-      // unzip/bsdtar 不认，必须用 PowerShell Expand-Archive 解压
-      const q = (s: string) => "'" + s.replace(/'/g, "''") + "'";
-      cmd = 'powershell.exe';
-      args = ['-NoProfile', '-Command',
-        'Expand-Archive -LiteralPath ' + q(zip) + ' -DestinationPath ' + q(dest) + ' -Force'];
-    } else {
-      cmd = 'unzip';
-      args = ['-o', zip, '-d', dest];
-    }
+    // 平台解压命令（Windows PowerShell Expand-Archive / 其他 unzip）见 cliPath.ts
+    const { cmd, args } = extractZipCommand(zip, dest, process.platform);
     execFile(cmd, args, { timeout: 120000, windowsHide: true }, (err, _o, stderr) => {
       if (err) {
         return reject(new Error('CLI 解压失败：' + ((stderr || '').trim() || err.message)));
@@ -192,12 +170,9 @@ function extractZip(zip: string, dest: string): Promise<void> {
 async function autoDownloadCli(): Promise<string> {
   const bin = autoCliBin();
   if (fs.existsSync(bin)) return bin;
-  if (process.platform !== 'win32' && process.platform !== 'linux') {
-    throw new Error('CLI 自动下载暂仅支持 Windows/Linux；macOS 请源码构建后设置 logcommenter.cliPath');
-  }
-  const asset = process.platform === 'win32'
-    ? 'logcommenter-windows-x86_64.zip' : 'logcommenter-linux-x86_64.zip';
-  const url = RELEASE_BASE + asset;
+  // 平台资产名（非 Windows/Linux 直接抛错）；URL = release latest 基址 + 资产名
+  const asset = releaseAssetName(process.platform);
+  const url = releaseAssetUrl(process.platform);
   return vscode.window.withProgress({
     location: vscode.ProgressLocation.Notification,
     title: 'LogCommenter: 首次使用，正在从 GitHub release 下载 CLI…',
@@ -223,29 +198,18 @@ function rootDir(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 }
 
-async function resolveCompileCommands(
-  context: vscode.ExtensionContext, startDir: string): Promise<string> {
+// 探测规则见 discovery.ts（纯逻辑，有单测）；这里只负责读配置/缓存与写回缓存
+function resolveCompileCommands(startDir: string): string {
   const cfg = vscode.workspace.getConfiguration('logcommenter');
-  const p = cfg.get<string>('compileCommands', '');
-  if (p) return p;
-  // 向上探测 + workspaceState 缓存（同一目录只探一次）
-  const cacheKey = 'cc:' + startDir;
-  const cached = context.workspaceState.get<string>(cacheKey);
-  if (cached && fs.existsSync(cached)) return cached;
-  let dir = startDir;
-  for (;;) {
-    const cand = path.join(dir, 'compile_commands.json');
-    if (fs.existsSync(cand)) {
-      void context.workspaceState.update(cacheKey, cand);
-      return cand;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  throw new Error(
-    '未找到 compile_commands.json（自 ' + startDir +
-    ' 向上探测；可设置 logcommenter.compileCommands 指定）');
+  const cacheKey = compileCommandsCacheKey(startDir);
+  const found = findCompileCommands(startDir, {
+    configured: cfg.get<string>('compileCommands', ''),
+    cached: context().workspaceState.get<string>(cacheKey),
+    exists: fs.existsSync
+  });
+  // 向上探测命中才写 workspaceState 缓存（同一目录只探一次）
+  if (found.source === 'walk') void context().workspaceState.update(cacheKey, found.path);
+  return found.path;
 }
 
 interface CliResult {
@@ -281,7 +245,8 @@ function friendlyExecError(bin: string, err: unknown): Error {
 }
 
 async function runCli(args: string[]): Promise<CliResult> {
-  const { bin, configuredPath } = resolveCli(rootDir());
+  const resolved = resolveCli(rootDir());
+  const { bin, configuredPath } = resolved;
   // 配置了具体路径：前置存在性检查，避免 spawn ENOENT 的英文晦涩报错
   if (configuredPath && !fs.existsSync(configuredPath)) {
     throw new Error(
@@ -294,7 +259,7 @@ async function runCli(args: string[]): Promise<CliResult> {
     return await execCliOnce(bin, args);
   } catch (err) {
     // 未配置路径且 PATH 无 CLI → 首次自动下载 release 版并重试一次
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && !configuredPath) {
+    if (shouldAutoDownload((err as NodeJS.ErrnoException).code, resolved)) {
       const auto = await autoDownloadCli();
       channel?.appendLine('$ ' + auto + ' ' + args.join(' '));
       try {
@@ -316,9 +281,12 @@ async function runCli(args: string[]): Promise<CliResult> {
 async function ensureMcpClient(): Promise<McpClient> {
   if (mcpClient && mcpClient.alive) return mcpClient;
   mcpClient = undefined;
-  const { bin, configuredPath } = resolveCli(rootDir());
+  const resolved = resolveCli(rootDir());
+  const { bin } = resolved;
   const opts = (b: string) => ({
     bin: b,
+    // clientInfo.version 用已安装扩展的清单版本（发布时由 tag 同步），不写死
+    clientVersion: String(context().extension.packageJSON.version ?? '0.0.0'),
     onLog: (line: string) => channel?.appendLine('[mcp] ' + line),
     onExit: (code: number | null) =>
       channel?.appendLine('[mcp] 进程退出 code=' + code)
@@ -327,7 +295,7 @@ async function ensureMcpClient(): Promise<McpClient> {
   try {
     mcpClient = await McpClient.start(opts(bin));
   } catch (err) {
-    if (err instanceof McpSpawnError && err.code === 'ENOENT' && !configuredPath) {
+    if (err instanceof McpSpawnError && shouldAutoDownload(err.code, resolved)) {
       const auto = await autoDownloadCli();
       channel?.appendLine('[mcp] spawn ' + auto + ' --mcp');
       mcpClient = await McpClient.start(opts(auto));
@@ -431,7 +399,7 @@ async function inject(withFriend: boolean): Promise<void> {
     if (ok !== '继续') return;
   }
   try {
-    const cc = await resolveCompileCommands(context(), path.dirname(editor.document.uri.fsPath));
+    const cc = resolveCompileCommands(path.dirname(editor.document.uri.fsPath));
     const lineText = editor.document.lineAt(pos.line).text;
     // --position 始终传（有位置时 CLI 以位置为准）；--var 仅在拿到标识符时传，
     // 整行选区不传，直接走 CLI 的整行兜底。
@@ -468,7 +436,7 @@ async function comment(): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) return void vscode.window.showErrorMessage('LogCommenter: 请先打开文件');
   try {
-    const cc = await resolveCompileCommands(context(), path.dirname(editor.document.uri.fsPath));
+    const cc = resolveCompileCommands(path.dirname(editor.document.uri.fsPath));
     const marker = (vscode.workspace.getConfiguration('logcommenter')
       .get<string>('marker', 'pengtest') || 'pengtest').trim() || 'pengtest';
     const args = [

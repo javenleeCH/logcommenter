@@ -39,8 +39,8 @@ double peakRssMb() {
 }
 
 std::string entryPath(long long i) {
-  return "D:/work/src/mod_" + std::to_string(i) + "/file_" +
-         std::to_string(i) + ".cpp";
+  return "D:/work/src/mod_" + std::to_string(i) + "/file_" + std::to_string(i) +
+         ".cpp";
 }
 
 int fail(const char *msg) {
@@ -87,8 +87,8 @@ int main(int argc, char **argv) {
   t0 = nowMs();
   for (int k = 0; k < lookups; ++k) {
     rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-    const long long i = static_cast<long long>((rng >> 33) %
-                                               static_cast<unsigned long long>(entries));
+    const long long i = static_cast<long long>(
+        (rng >> 33) % static_cast<unsigned long long>(entries));
     const std::string want = entryPath(i);
     std::string json;
     if (!warm.readEntry(want, &json)) return fail("readEntry miss");
@@ -97,10 +97,10 @@ int main(int argc, char **argv) {
   }
   double lookupAvgMs = (nowMs() - t0) / lookups;
 
-  std::printf(
-      "{\"entries\":%lld,\"build_ms\":%.1f,\"save_ms\":%.1f,"
-      "\"load_ms\":%.1f,\"lookups\":%d,\"lookup_avg_ms\":%.4f,"
-      "\"peak_rss_mb\":%.1f,\"ok\":true}\n",
-      entries, buildMs, saveMs, loadMs, lookups, lookupAvgMs, peakRssMb());
+  std::printf("{\"entries\":%lld,\"build_ms\":%.1f,\"save_ms\":%.1f,"
+              "\"load_ms\":%.1f,\"lookups\":%d,\"lookup_avg_ms\":%.4f,"
+              "\"peak_rss_mb\":%.1f,\"ok\":true}\n",
+              entries, buildMs, saveMs, loadMs, lookups, lookupAvgMs,
+              peakRssMb());
   return 0;
 }

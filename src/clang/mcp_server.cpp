@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../logengine/args.h"
+#include "../logengine/discover.h"
 #include "../logengine/file_apply.h"
 #include "../logengine/json.h"
 #include "../logengine/text_edit.h"
@@ -16,7 +17,12 @@ namespace logc {
 namespace {
 
 constexpr const char *kProtocolVersion = "2024-11-05";
-constexpr const char *kServerVersion = "0.5.0";
+// 服务端版本来自 CMake project(VERSION)（LOGCOMMENTER_VERSION），发版时只改
+// CMakeLists.txt 一处；脱离 CMake 的裸编译退化为 0.0.0。
+#ifndef LOGCOMMENTER_VERSION
+#define LOGCOMMENTER_VERSION "0.0.0"
+#endif
+constexpr const char *kServerVersion = LOGCOMMENTER_VERSION;
 
 JsonValue toolSchema(const char *name, const char *desc,
                      std::vector<std::pair<std::string, JsonValue>> props,
@@ -65,24 +71,27 @@ JsonValue toolsList() {
       "向 C++ 源文件注入类型感知观测日志（返回 1-based TextEdit JSON；"
       "write=true 直接落盘）。vars 多变量单趟解析；positions 优先于 vars。",
       {{"file", strProp("源文件绝对路径")},
-       {"compile_commands", strProp("compile_commands.json 路径")},
+       {"compile_commands",
+        strProp(
+            "compile_commands.json 路径（省略则自 file 所在目录向上探测）")},
        {"vars", strArrayProp("变量名列表（多目标单趟解析）")},
        {"var", strProp("单变量名（vars 的便捷形式）")},
        {"positions", strArrayProp("光标位置 \"line:col\" 列表（1-based）")},
        {"position", strProp("单位置 \"line:col\"（positions 的便捷形式）")},
-       {"marker", strProp("日志标记（默认 pengtest）")},
        {"template", strProp("观测模板，{var}/{expr}/{type} 占位符")},
        {"friend", boolProp("对象不可流式时注入 friend operator<<（改头文件）")},
        {"write", boolProp("edit 直接写入目标文件")}},
-      {"file", "compile_commands"}));
+      {"file"}));
   tools.push(toolSchema(
       "comment",
       "注释含标记的日志语句（file 可为目录批量；返回 TextEdit JSON）。",
       {{"file", strProp("源文件或目录绝对路径")},
-       {"compile_commands", strProp("compile_commands.json 路径")},
+       {"compile_commands",
+        strProp(
+            "compile_commands.json 路径（省略则自 file 所在目录向上探测）")},
        {"marker", strProp("日志标记（默认 pengtest）")},
        {"write", boolProp("edit 直接写入目标文件")}},
-      {"file", "compile_commands"}));
+      {"file"}));
   tools.push(toolSchema(
       "strip",
       "整行移除观测日志（纯文本，无需 compile_commands；file 可为目录）。",
@@ -138,8 +147,8 @@ ToolOut dispatchTool(const std::string &name, const JsonValue &args,
   a.file = file->str;
   if (const JsonValue *w = args.find("write"); w && w->isBool())
     a.write = w->boolean;
-  if (const JsonValue *m = args.find("marker"); m && m->isString() &&
-      !m->str.empty())
+  if (const JsonValue *m = args.find("marker");
+      m && m->isString() && !m->str.empty())
     a.marker = m->str;
 
   if (name == "strip") {
@@ -151,11 +160,17 @@ ToolOut dispatchTool(const std::string &name, const JsonValue &args,
     return o;
   }
   const JsonValue *cc = args.find("compile_commands");
-  if (!cc || !cc->isString() || cc->str.empty()) {
-    *paramErr = "compile_commands (non-empty string) is required";
-    return o;
+  if (cc && cc->isString() && !cc->str.empty()) {
+    a.compileJson = cc->str;
+  } else {
+    // 省略 compile_commands：自 file 所在目录逐级向上探测（与 CLI 一致）
+    a.compileJson = discoverCompileCommands(a.file);
+    if (a.compileJson.empty()) {
+      *paramErr = "compile_commands not given and none found from " + a.file +
+                  " upward";
+      return o;
+    }
   }
-  a.compileJson = cc->str;
   if (name == "comment") {
     a.action = Action::kComment;
     OpsResult r = runCommentOps(a, exePath, session);
@@ -166,8 +181,8 @@ ToolOut dispatchTool(const std::string &name, const JsonValue &args,
   }
   if (name == "inject") {
     a.action = Action::kInject;
-    if (const JsonValue *t = args.find("template"); t && t->isString() &&
-        !t->str.empty())
+    if (const JsonValue *t = args.find("template");
+        t && t->isString() && !t->str.empty())
       a.tmpl = t->str;
     if (const JsonValue *f = args.find("friend"); f && f->isBool())
       a.friend_ = f->boolean;
@@ -270,11 +285,14 @@ int runMcpServer(const std::string &exePath) {
       info.set("name", JsonValue::of("logcommenter"));
       info.set("version", JsonValue::of(kServerVersion));
       r.set("serverInfo", std::move(info));
-      r.set("instructions", JsonValue::of(
-          "C++ 观测日志工具：inject 注入类型感知日志（返回 1-based TextEdit "
-          "JSON，write=true 落盘），comment 注释标记日志，strip 整行移除观测。"
-          "inject/comment 需要 compile_commands.json；同一文件未修改时重复"
-          "调用命中 AST 缓存（毫秒级）。多目标用 vars[]/positions[] 单趟产出。"));
+      r.set(
+          "instructions",
+          JsonValue::of(
+              "C++ 观测日志工具：inject 注入类型感知日志（返回 1-based TextEdit "
+              "JSON，write=true 落盘），comment 注释标记日志，strip 整行移除观测。"
+              "inject/comment 需要 compile_commands.json（省略则自 file 所在"
+              "目录向上探测）；同一文件未修改时重复调用命中 AST 缓存（毫秒级）。"
+              "多目标用 vars[]/positions[] 单趟产出。"));
       sendResult(id, std::move(r));
     } else if (m == "notifications/initialized" ||
                m == "notifications/cancelled") {

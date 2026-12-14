@@ -1,0 +1,53 @@
+# logcommenter 代码风格：以 LLVM 为基线，按仓库既有写法微调。
+# 目标：clang-format 对现有源文件几乎零改动（不做"更规范"的大面积重排）。
+# 验证：python tools/check_format.py（--dry-run --Werror 门禁）
+BasedOnStyle: LLVM
+
+# --- 基础：2 空格缩进、80 列、指针/引用靠右（int *p / const std::string &s）---
+IndentWidth: 2
+TabWidth: 8
+UseTab: Never
+ColumnLimit: 80
+PointerAlignment: Right
+ReferenceAlignment: Pointer
+DerivePointerAlignment: false
+# 访问修饰符缩进 1 列（` public:`），与既有 class 写法一致
+AccessModifierOffset: -1
+
+# --- 贴合既有写法的放宽项（LLVM 默认会把这些拆成多行）---
+# 既有代码大量使用 `if (cond) return x;` / `for (...) ++i;`
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+# `if (c == '"') { inStr = true; continue; }`
+AllowShortBlocksOnASingleLine: Always
+# `case '"': out += "\\\""; break;`
+AllowShortCaseLabelsOnASingleLine: true
+# case 标签相对 switch 缩进一级
+IndentCaseLabels: true
+
+# --- 注释：行尾注释前统一两个空格 ---
+SpacesBeforeTrailingComments: 2
+# 注释一律不重排：源码注释大量是中文，clang-format 按显示宽度（中文占 2 列）
+# 计列，会把按"80 字符"折好的注释重新折行、破坏语义分组；代码行仍按 80 列折行。
+ReflowComments: Never
+
+# --- include：不自动排序 ---
+# 既有 include 块顺序是人工维护的（主头文件在前、其后按依赖分组），
+# 自动排序会把它们重排；不为此做一次性大改。
+SortIncludes: Never
+
+# --- 字符串字面量：不自动折断 ---
+# 测试/E2E fixture 里大量手写多行字符串拼接（每行一个字面量，便于阅读与比对），
+# 自动折断会把它们重新切分、破坏与 fixture 的对应关系。
+BreakStringLiterals: false
+
+# --- 宏续行反斜杠：按"最长行 + 1"对齐 ---
+# test_framework.h 的续行反斜杠是手工按固定列对齐的；Right（LLVM 默认）会把它们
+# 拉到 80 列，DontAlign 会拆成参差的一个空格，Left 保持"对齐"的观感且改动最少。
+AlignEscapedNewlines: Left
+
+# --- 函数声明：返回类型不单独成行 ---
+# 既有长签名都是"返回类型 + 函数名同行、参数在括号后折行"
+# （如 engine_internal.h 的 sanitizeCompileArgs），提高该惩罚避免 clang-format
+# 把返回类型甩到单独一行。
+PenaltyReturnTypeOnItsOwnLine: 1000

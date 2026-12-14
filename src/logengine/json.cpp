@@ -107,13 +107,12 @@ struct Parser {
   explicit Parser(const std::string &text) : s(text) {}
 
   bool fail(const std::string &msg) {
-    if (err.empty())
-      err = msg + " at offset " + std::to_string(i);
+    if (err.empty()) err = msg + " at offset " + std::to_string(i);
     return false;
   }
   void ws() {
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
-                            s[i] == '\r'))
+    while (i < s.size() &&
+           (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'))
       ++i;
   }
   bool lit(const char *word) {
@@ -156,7 +155,10 @@ struct Parser {
     *out = JsonValue::object();
     ++i;  // '{'
     ws();
-    if (i < s.size() && s[i] == '}') { ++i; return true; }
+    if (i < s.size() && s[i] == '}') {
+      ++i;
+      return true;
+    }
     for (;;) {
       ws();
       if (i >= s.size() || s[i] != '"') return fail("expected object key");
@@ -169,8 +171,14 @@ struct Parser {
       if (!value(&v)) return false;
       out->set(key, std::move(v));
       ws();
-      if (i < s.size() && s[i] == ',') { ++i; continue; }
-      if (i < s.size() && s[i] == '}') { ++i; return true; }
+      if (i < s.size() && s[i] == ',') {
+        ++i;
+        continue;
+      }
+      if (i < s.size() && s[i] == '}') {
+        ++i;
+        return true;
+      }
       return fail("expected ',' or '}'");
     }
   }
@@ -179,14 +187,23 @@ struct Parser {
     *out = JsonValue::array();
     ++i;  // '['
     ws();
-    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    if (i < s.size() && s[i] == ']') {
+      ++i;
+      return true;
+    }
     for (;;) {
       JsonValue v;
       if (!value(&v)) return false;
       out->push(std::move(v));
       ws();
-      if (i < s.size() && s[i] == ',') { ++i; continue; }
-      if (i < s.size() && s[i] == ']') { ++i; return true; }
+      if (i < s.size() && s[i] == ',') {
+        ++i;
+        continue;
+      }
+      if (i < s.size() && s[i] == ']') {
+        ++i;
+        return true;
+      }
       return fail("expected ',' or ']'");
     }
   }
@@ -297,8 +314,8 @@ struct Parser {
         return fail("invalid exponent");
       while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
     }
-    *out = JsonValue::of(std::strtod(s.substr(start, i - start).c_str(),
-                                     nullptr));
+    *out =
+        JsonValue::of(std::strtod(s.substr(start, i - start).c_str(), nullptr));
     return true;
   }
 };

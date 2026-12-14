@@ -165,7 +165,8 @@ TEST_CASE(index_read_normalized_abs_path) {
   {
     std::ofstream f(db);
     f << "[\n"
-      << "  {\"directory\":\"" << dir << "\",\"file\":\"" << dir << "/./logc_norm_src.cpp\","
+      << "  {\"directory\":\"" << dir << "\",\"file\":\"" << dir
+      << "/./logc_norm_src.cpp\","
       << "\"command\":\"g++ -c logc_norm_src.cpp\"}\n"
       << "]\n";
   }
@@ -221,7 +222,8 @@ TEST_CASE(index_read_case_insensitive_windows_drive) {
   EXPECT_TRUE(idx.build(db, &err));
   std::string entry;
   // 小写盘符 + 反斜杠（插件 fsPath 形态）→ 应命中大写盘符 + 正斜杠的键
-  EXPECT_TRUE(idx.readEntry("d:\\codespace\\CDir\\vkdemo\\src\\main.cpp", &entry));
+  EXPECT_TRUE(
+      idx.readEntry("d:\\codespace\\CDir\\vkdemo\\src\\main.cpp", &entry));
   EXPECT_CONTAINS(entry, "main.cpp");
   // 路径段大小写混用（codespace vs CodeSpace）同样应命中
   EXPECT_TRUE(idx.readEntry("D:/CodeSpace/CDir/vkdemo/src/main.cpp", &entry));
@@ -236,11 +238,10 @@ TEST_CASE(index_read_relative_file_via_directory) {
   namespace fs = std::filesystem;
   std::string base =
       tmpDir() + "/logc_relproj_" +
-      std::to_string(std::chrono::system_clock::now()
-                         .time_since_epoch()
-                         .count());
-  std::string out = base + "/out";                 // compile_commands 的 directory
-  std::string srcDir = base + "/foundation/src";   // 相对 out 向上两级
+      std::to_string(
+          std::chrono::system_clock::now().time_since_epoch().count());
+  std::string out = base + "/out";  // compile_commands 的 directory
+  std::string srcDir = base + "/foundation/src";  // 相对 out 向上两级
   std::string src = srcDir + "/a.cpp";
   fs::create_directories(out);
   fs::create_directories(srcDir);
@@ -316,7 +317,7 @@ TEST_CASE(index_streaming_chunk_boundary) {
 }
 
 TEST_CASE(index_cache_v1_rejected) {
-  // 旧版缓存（无 #logc-idx-v2 首行标记）应被拒绝，由调用方重建。
+  // 旧版缓存（无 #logc-idx-v4 首行标记）应被拒绝，由调用方重建。
   std::string p = makeFixture();
   std::string cache = p + ".logc-idx";
   {

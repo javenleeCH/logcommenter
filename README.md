@@ -1,4 +1,5 @@
 # logcommenter
+中文 | [English](README.en.md)
 
 基于 **Clang / LibTooling** 的 C++ 源码日志工具：既能**一键注释**带标记（`pengtest`）的日志语句，也能对**选中变量注入类型感知的观测日志**。CLI 输出 **1-based JSON TextEdit**，天然对接 VSCode 插件做源码改写。
 
@@ -20,10 +21,10 @@
 ```
 用法:
   logcommenter --inject --file <path> --var <name> [--position line:col]
-      --compile-commands <compile_commands.json> [--friend]
+      [--compile-commands <compile_commands.json>] [--friend]
   logcommenter --inject --file <path> --position <line:col>
-      --compile-commands <compile_commands.json> [--friend]
-  logcommenter --comment --file <path|dir> --compile-commands <compile_commands.json>
+      [--compile-commands <compile_commands.json>] [--friend]
+  logcommenter --comment --file <path|dir> [--compile-commands <compile_commands.json>]
       [--marker <str>]
   logcommenter --strip --file <path|dir>
   logcommenter --mcp
@@ -49,9 +50,11 @@
   --write                     把产出的 edit 直接改写到目标文件（含跨文件
                               friend 头文件）；stdout 仍输出 JSON 便于
                               校验，写失败时退出码 1
-  --compile-commands PATH     compile_commands.json 路径
+  --compile-commands PATH     compile_commands.json 路径（省略则自 --file 目录向上探测）
   --help                      帮助
 ```
+
+`--compile-commands` 可省略：自 `--file` 所在目录逐级向上探测 `compile_commands.json`（就近优先；探测不到则报错退出）。
 
 `--inject` 用 **`--var`（按名字）** 或 **`--position`（按光标位置）** 二选一定位。输出示例：
 
@@ -127,7 +130,8 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
 - **协议**：MCP stdio 传输（JSON-RPC 2.0，按行分帧），`initialize` / `tools/list` /
   `tools/call` / `ping`；stdout 只承载协议消息，日志/计时走 stderr。三个 tool：
   `inject` / `comment` / `strip`，参数镜像 CLI（`file`、`compile_commands`、`marker`、
-  `template`、`friend`、`write`…），返回同一种 1-based TextEdit JSON。
+  `template`、`friend`、`write`…；`compile_commands` 可省略，同 CLI 自动探测），
+  返回同一种 1-based TextEdit JSON。
 - **多目标单趟**：`inject` 支持 `vars: ["a","b",…]` 与 `positions: ["10:8",…]`
   （positions 优先），一次引擎执行产出全部 edit——CLI 形态每个变量要起一次进程。
 - **AST 缓存（LRU）**：键 = 文件绝对路径 + 清洗后编译参数哈希 + 主文件 mtime/size，
@@ -205,7 +209,7 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：101 cases / 320 checks，覆盖格式表（含 --template 渲染）、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、edit 落盘（file_apply，含区间删除）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。
+- **单测**（`logcommenter_tests`）：91 cases / 2882 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
   - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；双平台跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）；双平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / 多目标单趟 / write+strip 闭环 / 错误协议）。

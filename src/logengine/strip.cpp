@@ -24,8 +24,14 @@ size_t obsStmtEnd(const std::string &s, size_t markerPos) {
       else if (c == '\'') inChar = false;
       continue;
     }
-    if (c == '"') { inStr = true; continue; }
-    if (c == '\'') { inChar = true; continue; }
+    if (c == '"') {
+      inStr = true;
+      continue;
+    }
+    if (c == '\'') {
+      inChar = true;
+      continue;
+    }
     if (c == '/' && i + 1 < s.size()) {
       if (s[i + 1] == '/') return std::string::npos;  // 行注释：其后无语句结束
       if (s[i + 1] == '*') {

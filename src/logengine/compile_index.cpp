@@ -242,8 +242,8 @@ std::string absolutePath(const std::string &p) {
 bool isAbsolutePath(const std::string &p) {
   if (!p.empty() && (p[0] == '/' || p[0] == '\\')) return true;
 #ifdef _WIN32
-  if (p.size() >= 2 &&
-      std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':')
+  if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) &&
+      p[1] == ':')
     return true;
 #endif
   return false;
@@ -284,8 +284,7 @@ void CompileIndex::rebuildNorm() {
   for (auto &kv : idx_) {
     // first-wins：与旧线性扫描的命中顺序一致（重复归一键极少见）
     norm_.emplace(normalizeCompare(kv.first), kv.first);
-    if (!kv.second.absKey.empty())
-      norm_.emplace(kv.second.absKey, kv.first);
+    if (!kv.second.absKey.empty()) norm_.emplace(kv.second.absKey, kv.first);
   }
 }
 
@@ -400,7 +399,8 @@ bool CompileIndex::saveCache(const std::string &cachePath) const {
     f << "{\"f\":\"" << esc(kv.first) << "\",\"o\":" << kv.second.offset
       << ",\"l\":" << kv.second.length << ",\"d\":" << kv.second.dirOff
       << ",\"dl\":" << kv.second.dirLen;
-    if (!kv.second.absKey.empty()) f << ",\"a\":\"" << esc(kv.second.absKey) << "\"";
+    if (!kv.second.absKey.empty())
+      f << ",\"a\":\"" << esc(kv.second.absKey) << "\"";
     f << "}\n";
   }
   return f.good();
@@ -413,11 +413,9 @@ bool CompileIndex::loadCache(const std::string &cachePath,
   // 版本检测 + #src 状态行（json 的 size/mtime 快照）：旧格式或缺失时返回
   // false，调用方走 build 重建。
   std::string firstLine;
-  if (!std::getline(f, firstLine) || firstLine != "#logc-idx-v4")
-    return false;
+  if (!std::getline(f, firstLine) || firstLine != "#logc-idx-v4") return false;
   std::string srcLine;
-  if (!std::getline(f, srcLine) || srcLine.rfind("#src ", 0) != 0)
-    return false;
+  if (!std::getline(f, srcLine) || srcLine.rfind("#src ", 0) != 0) return false;
   std::istringstream is(srcLine.substr(5));
   if (!(is >> size_ >> mtime_)) return false;
   idx_.clear();

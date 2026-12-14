@@ -77,7 +77,10 @@ SourceLocation skipTrailingCommentAndSpace(SourceManager &SM,
   if (invalid || !data) return at;
   const char *p = data;
   while (*p) {
-    if (*p == ' ' || *p == '\t') { ++p; continue; }
+    if (*p == ' ' || *p == '\t') {
+      ++p;
+      continue;
+    }
     if (*p == '\r' || *p == '\n') break;
     if (p[0] == '/' && p[1] == '/') {
       while (*p && *p != '\r' && *p != '\n') ++p;
@@ -165,11 +168,13 @@ class Observer : public MatchFinder::MatchCallback {
  private:
   const CliArgs &args_;
   Collector *col_;
-  std::set<const VarDecl *> seen_;  // 已注入变量（canonical decl），position 模式去重
+  std::set<const VarDecl *>
+      seen_;  // 已注入变量（canonical decl），position 模式去重
   // 已注入 friend 声明的类（canonical decl）：同一类多个变量只声明/定义一次，
   // 否则会生成重复函数定义（重定义错误）。
   std::set<const Decl *> friended_;
-  std::set<unsigned> commentedLines_;  // 已注释行号（同一行多条日志只插一份 "// "）
+  std::set<unsigned>
+      commentedLines_;  // 已注释行号（同一行多条日志只插一份 "// "）
   std::vector<const FunctionDecl *> shiftOps_;  // TU 内可见的 operator<< 声明
 
   bool isTarget(const StringLiteral *Str) const {
@@ -189,14 +194,15 @@ class Observer : public MatchFinder::MatchCallback {
     return n == "basic_ostream" || n == "ostream";
   }
 
-  bool isStreamableViaOperator(const ASTContext &Ctx,
-                               QualType varType) const {
+  bool isStreamableViaOperator(const ASTContext &Ctx, QualType varType) const {
     QualType vt = varType.getNonReferenceType().getUnqualifiedType();
     for (const FunctionDecl *FD : shiftOps_) {
       if (FD->getNumParams() < 2) continue;
       if (!isOStreamType(Ctx, FD->getParamDecl(0)->getType())) continue;
-      QualType p1 =
-          FD->getParamDecl(1)->getType().getNonReferenceType().getUnqualifiedType();
+      QualType p1 = FD->getParamDecl(1)
+                        ->getType()
+                        .getNonReferenceType()
+                        .getUnqualifiedType();
       // 模板参数（template<typename T>）接受任意类型
       if (p1->isTemplateTypeParmType() || p1->isDependentType()) return true;
       if (Ctx.hasSameType(p1, vt)) return true;
@@ -237,7 +243,8 @@ class Observer : public MatchFinder::MatchCallback {
   // 且非 inline）。类名取自定义处；非模板、有完整定义的 Record 才支持。
   static std::string friendDeclText(const std::string &tname,
                                     const std::string &indent) {
-    return "\n" + indent + "  friend std::ostream& operator<<(std::ostream& _os, const " +
+    return "\n" + indent +
+           "  friend std::ostream& operator<<(std::ostream& _os, const " +
            tname + "& _v);\n" + indent;
   }
 
@@ -332,16 +339,15 @@ class Observer : public MatchFinder::MatchCallback {
   void handleInject(const MatchFinder::MatchResult &res) {
     // 变量来源：位置模式可命中引用（使用处）或声明（定义处）
     const DeclRefExpr *Ref = res.Nodes.getNodeAs<DeclRefExpr>("target_ref");
-    const VarDecl *VD = Ref ? llvm::dyn_cast<VarDecl>(Ref->getDecl())
-                            : nullptr;
+    const VarDecl *VD = Ref ? llvm::dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
     if (!VD) VD = res.Nodes.getNodeAs<VarDecl>("target_var");
     if (!VD) return;
     // 主文件收敛：--file 之外的命中（头文件变量/形参、宏展开合成位置）一律
     // 跳过——其 (line,col) 属于别的文件，行号撞号会误过位置过滤，进入输出
     // 后 TextEdit 会指向主文件的错误位置（真实 monorepo 大头文件必炸）。
     SourceManager &SM = res.Context->getSourceManager();
-    if (SM.getFileID(SM.getFileLoc(
-            Ref ? Ref->getBeginLoc() : VD->getLocation())) !=
+    if (SM.getFileID(
+            SM.getFileLoc(Ref ? Ref->getBeginLoc() : VD->getLocation())) !=
         SM.getMainFileID())
       return;
     // 位置模式：光标必须落在命中的节点（声明或引用）自身范围内；多位置
@@ -349,15 +355,18 @@ class Observer : public MatchFinder::MatchCallback {
     // varDecl 与 declRefExpr 两个 matcher 对同一变量各回调一次，若先去重，
     // "位置在引用处"的命中会被未过位置的声明命中提前占用 seen_ 而整体落空。
     if (!args_.positions.empty() &&
-        !anyPositionInRange(res, Ref ? Ref->getSourceRange()
-                                     : VD->getSourceRange()))
+        !anyPositionInRange(res,
+                            Ref ? Ref->getSourceRange() : VD->getSourceRange()))
       return;
     // 多变量模式（MCP vars[]）：matcher 匹配全部声明，这里按名字集合过滤。
     if (args_.positions.empty() && !args_.vars.empty()) {
       const std::string name = VD->getNameAsString();
       bool in = false;
       for (const std::string &v : args_.vars)
-        if (v == name) { in = true; break; }
+        if (v == name) {
+          in = true;
+          break;
+        }
       if (!in) return;
     }
     // 变量来源分三类：
@@ -407,7 +416,8 @@ class Observer : public MatchFinder::MatchCallback {
             col_->friendDefs.push_back(friendDefText(*res.Context, RD));
           }
           fmt.streamable = true;
-          fmt.expr = var;  // 与 operator<< 实查分支一致：观测行 << 表达式必须是变量
+          fmt.expr =
+              var;  // 与 operator<< 实查分支一致：观测行 << 表达式必须是变量
         }
       }
     }
@@ -444,10 +454,10 @@ class Observer : public MatchFinder::MatchCallback {
       // 形参不属于任何 FunctionDecl，getParentFunctionOrMethod() 返回 null；
       // dyn_cast 对 null DeclContext* 会解引用崩溃，必须用 dyn_cast_or_null。
       at = insertLocAtFunctionBodyStart(
-          res, dyn_cast_or_null<FunctionDecl>(
-                   VD->getParentFunctionOrMethod()));
+          res, dyn_cast_or_null<FunctionDecl>(VD->getParentFunctionOrMethod()));
     } else {
-      at = insertLocAtFunctionBodyStart(res, enclosingFunction(*res.Context, Ref));
+      at = insertLocAtFunctionBodyStart(res,
+                                        enclosingFunction(*res.Context, Ref));
     }
     if (at.isInvalid()) return;
     // 幂等（方案 §3.4）：插入点后两行内已有该变量的 [obs] 观测行则跳过，
@@ -474,14 +484,10 @@ class Observer : public MatchFinder::MatchCallback {
       const Stmt *body = nullptr;
       auto gp = res.Context->getParents(*DS);
       if (!gp.empty()) {
-        if (const auto *F = gp[0].get<ForStmt>())
-          body = F->getBody();
-        else if (const auto *I = gp[0].get<IfStmt>())
-          body = I->getThen();
-        else if (const auto *S = gp[0].get<SwitchStmt>())
-          body = S->getBody();
-        else if (const auto *W = gp[0].get<WhileStmt>())
-          body = W->getBody();
+        if (const auto *F = gp[0].get<ForStmt>()) body = F->getBody();
+        else if (const auto *I = gp[0].get<IfStmt>()) body = I->getThen();
+        else if (const auto *S = gp[0].get<SwitchStmt>()) body = S->getBody();
+        else if (const auto *W = gp[0].get<WhileStmt>()) body = W->getBody();
       }
       if (body) {
         if (!isa<CompoundStmt>(body)) return SourceLocation();
@@ -498,8 +504,8 @@ class Observer : public MatchFinder::MatchCallback {
 
   // 插入点：函数体 { 之后（形参 / 全局变量观测）。仅函数**定义**（有复合体）
   // 支持；函数声明（无体）放弃——插进去会破坏语法。
-  SourceLocation insertLocAtFunctionBodyStart(const MatchFinder::MatchResult &res,
-                                              const FunctionDecl *FD) const {
+  SourceLocation insertLocAtFunctionBodyStart(
+      const MatchFinder::MatchResult &res, const FunctionDecl *FD) const {
     if (!FD) return SourceLocation();
     const Stmt *bodyStmt = FD->getBody();
     const auto *body = bodyStmt ? dyn_cast<CompoundStmt>(bodyStmt) : nullptr;
@@ -511,8 +517,8 @@ class Observer : public MatchFinder::MatchCallback {
   }
 
   // 幂等探测：插入点后的源码（至多两行）已含该变量的观测标记则视为已注入。
-  bool alreadyObserved(const MatchFinder::MatchResult &res,
-                       SourceLocation at, const std::string &marker) const {
+  bool alreadyObserved(const MatchFinder::MatchResult &res, SourceLocation at,
+                       const std::string &marker) const {
     if (!at.isValid() || marker.empty()) return false;
     SourceManager &SM = res.Context->getSourceManager();
     bool invalid = false;
@@ -531,8 +537,8 @@ class Observer : public MatchFinder::MatchCallback {
 
   // 位置过滤：传入的 position (line,col) 必须落在范围上（含边界）。
   // 命中返回 true；未给 position 时不过滤（此时由 matcher 的 hasName 收敛）。
-  bool locInRange(const MatchFinder::MatchResult &res, SourceRange R,
-                  int line, int col) const {
+  bool locInRange(const MatchFinder::MatchResult &res, SourceRange R, int line,
+                  int col) const {
     SourceManager &SM = res.Context->getSourceManager();
     const LangOptions &LO = res.Context->getLangOpts();
     SourceLocation b = SM.getSpellingLoc(R.getBegin());
@@ -565,25 +571,21 @@ class Observer : public MatchFinder::MatchCallback {
 // 按名字集合过滤（回调量与位置模式的全引用匹配同量级，可接受）。
 void setupMatchers(MatchFinder &mf, Observer &obs, const CliArgs &args) {
   if (args.action == Action::kComment) {
+    mf.addMatcher(callExpr(hasAnyArgument(stringLiteral().bind("func_log_str")))
+                      .bind("log_call"),
+                  &obs);
     mf.addMatcher(
-        callExpr(hasAnyArgument(stringLiteral().bind("func_log_str")))
-            .bind("log_call"),
-        &obs);
-    mf.addMatcher(
-        callExpr(
-            callee(functionDecl(hasName("operator<<"))),
-            hasArgument(1, stringLiteral().bind("stream_log_str")),
-            hasArgument(0, declRefExpr(
-                               to(varDecl(hasAnyName(
-                                   "cout", "cerr", "clog"))))))
+        callExpr(callee(functionDecl(hasName("operator<<"))),
+                 hasArgument(1, stringLiteral().bind("stream_log_str")),
+                 hasArgument(0, declRefExpr(to(varDecl(
+                                    hasAnyName("cout", "cerr", "clog"))))))
             .bind("log_stream"),
         &obs);
   } else if (args.action == Action::kInject) {
     // 预收集 TU 内可见的 operator<< 声明（inject 类型实查用）。
     // 收集回调在 run() 中先于 handleInject 处理（见 Observer::run）。
     mf.addMatcher(
-        functionDecl(hasOverloadedOperatorName("<<")).bind("op_shift"),
-        &obs);
+        functionDecl(hasOverloadedOperatorName("<<")).bind("op_shift"), &obs);
     if (!args.positions.empty()) {
       // 有光标位置时以位置为准：匹配引用（使用处）与声明（定义处），回调里
       // 按 (line,col) 过滤。插件同时传 --var 与 --position，且 --var 可能是
@@ -606,9 +608,7 @@ class EngineConsumer : public ASTConsumer {
       : observer_(args, c), mf_(mf) {
     setupMatchers(*mf_, observer_, args);
   }
-  void HandleTranslationUnit(ASTContext &Ctx) override {
-    mf_->matchAST(Ctx);
-  }
+  void HandleTranslationUnit(ASTContext &Ctx) override { mf_->matchAST(Ctx); }
 
  private:
   Observer observer_;
@@ -725,8 +725,7 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
   for (auto &p : col.inserts) {
     // 协议不变量：非 friend edit 必须位于主文件（--file）。防御性兜底——
     // 头文件/宏合成位置即便漏过上游过滤，也不允许以主文件行号输出。
-    if (SM.getFileID(SM.getFileLoc(p.first)) != SM.getMainFileID())
-      continue;
+    if (SM.getFileID(SM.getFileLoc(p.first)) != SM.getMainFileID()) continue;
     TextEdit e;
     e.start.line = SM.getSpellingLineNumber(p.first);
     e.start.col = SM.getSpellingColumnNumber(p.first);
@@ -762,8 +761,8 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
     size_t end = buf.size();
     if (end > 0 && buf[end - 1] == '\n') --end;
     if (end > 0 && buf[end - 1] == '\r') --end;
-    SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
-        static_cast<int>(end));
+    SourceLocation at =
+        SM.getLocForStartOfFile(fid).getLocWithOffset(static_cast<int>(end));
     if (at.isValid()) {
       TextEdit e;
       e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
@@ -801,9 +800,8 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
       e.start.line = static_cast<int>(L);
       e.start.col = 1;
       e.end = e.start;
-      e.text = lineIndentAt(SM, ls) +
-               "std::cout << \"[obs] line " + std::to_string(L) +
-               "\" << std::endl;\n";
+      e.text = lineIndentAt(SM, ls) + "std::cout << \"[obs] line " +
+               std::to_string(L) + "\" << std::endl;\n";
       edits->push_back(e);
     }
   }
@@ -823,9 +821,7 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
     }
   }
   if (needsIostream) addHeaderInclude(SM, "iostream", edits);
-  if (edits->empty() && err) {
-    *err = "no matching target found";
-  }
+  if (edits->empty() && err) { *err = "no matching target found"; }
 }
 
 class EngineAction : public ASTFrontendAction {
@@ -851,8 +847,8 @@ class EngineAction : public ASTFrontendAction {
   }
 
   void EndSourceFileAction() override {
-    finalizeEdits(getCompilerInstance().getSourceManager(), args_, col_,
-                  edits_, err_);
+    finalizeEdits(getCompilerInstance().getSourceManager(), args_, col_, edits_,
+                  err_);
     // Begin 到此刻 = 主文件解析 + AST 匹配 + edit 收集
     if (g_timer) g_timer->mark("parse+match");
   }

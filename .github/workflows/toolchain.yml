@@ -52,7 +52,7 @@ jobs:
             install: choco install ccache -y && choco install ninja -y
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 构建类型 → 后缀/CMAKE_BUILD_TYPE/ccache key
       - name: Resolve build type
@@ -70,7 +70,7 @@ jobs:
 
       - name: Restore ccache
         id: ccache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.ccache
           key: toolchain-${{ matrix.plat }}-${{ github.event.inputs.build_type }}-llvm-${{ github.event.inputs.llvm_version }}
@@ -160,7 +160,7 @@ jobs:
 
       - name: Save ccache
         if: always() && steps.ccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.ccache
           key: toolchain-${{ matrix.plat }}-${{ github.event.inputs.build_type }}-llvm-${{ github.event.inputs.llvm_version }}

@@ -27,9 +27,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <psapi.h>    // GetProcessMemoryInfo（AST 缓存成本估算）
+#include <psapi.h>  // GetProcessMemoryInfo（AST 缓存成本估算）
 #else
-#include <unistd.h>   // sysconf
+#include <unistd.h>  // sysconf
 #endif
 
 #include "clang/AST/ASTContext.h"
@@ -113,9 +113,8 @@ void destroyEngineSession(EngineSession *s) { delete s; }
 
 bool runSessionEngine(EngineSession &S, const CliArgs &args,
                       const std::string &compileJson,
-                      const std::string &exePath,
-                      std::vector<TextEdit> *edits, std::string *err,
-                      std::string *warn) {
+                      const std::string &exePath, std::vector<TextEdit> *edits,
+                      std::string *err, std::string *warn) {
   namespace fs = std::filesystem;
   if (args.file.empty()) {
     if (err) *err = "missing --file";
@@ -145,7 +144,8 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
   std::error_code ec;
   auto ftime = fs::last_write_time(args.file, ec);
   long long mtime = ec ? 0 : ftime.time_since_epoch().count();
-  long long fsize = ec ? -1 : static_cast<long long>(fs::file_size(args.file, ec));
+  long long fsize =
+      ec ? -1 : static_cast<long long>(fs::file_size(args.file, ec));
   std::string argsKey;
   std::vector<std::string> argVec;
   if (!cmds.empty()) {
@@ -204,9 +204,9 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
     // ASTUnit 的 ConfigureDiags 会 setClient(new FilterAndStore...) 并
     // delete 旧 owned client——给静态对象会堆损坏（0xC0000374）。
     // 错误经 CaptureDiagsKind::All 存进 ASTUnit，hasErrorOccurred 判定不受影响。
-    IntrusiveRefCntPtr<DiagnosticsEngine> diags(new DiagnosticsEngine(
-        llvm::makeIntrusiveRefCnt<DiagnosticIDs>(), *diagOpts,
-        new IgnoringDiagConsumer));
+    IntrusiveRefCntPtr<DiagnosticsEngine> diags(
+        new DiagnosticsEngine(llvm::makeIntrusiveRefCnt<DiagnosticIDs>(),
+                              *diagOpts, new IgnoringDiagConsumer));
     diags->setIgnoreAllWarnings(true);
     CreateInvocationOptions opts;
     opts.Diags = diags;
@@ -248,8 +248,8 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
     size_t cost = rss1 > rss0 ? rss1 - rss0 : 0;
     EngineSession::CachedAst *cached = nullptr;
     if (S.cap > 0) {
-      S.lru.push_front(EngineSession::CachedAst{
-          fileKey, argsKey, mtime, fsize, diags, std::move(unit), cost});
+      S.lru.push_front(EngineSession::CachedAst{fileKey, argsKey, mtime, fsize,
+                                                diags, std::move(unit), cost});
       S.usedBytes += cost;
       while (S.lru.size() > S.cap ||
              (S.budgetBytes > 0 && S.usedBytes > S.budgetBytes &&

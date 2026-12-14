@@ -9,6 +9,7 @@
 #include "clang/mcp_server.h"
 #include "clang/ops.h"
 #include "logengine/args.h"
+#include "logengine/discover.h"
 #include "logengine/file_apply.h"
 #include "logengine/text_edit.h"
 
@@ -20,8 +21,8 @@ static void usage(const char *prog) {
       "\n"
       "用法:\n"
       "  %s --inject --file <path> --var <name> [--position line:col]\n"
-      "      --compile-commands <compile_commands.json> [--friend]\n"
-      "  %s --comment --file <path|dir> --compile-commands <compile_commands.json>\n"
+      "      [--compile-commands <compile_commands.json>] [--friend]\n"
+      "  %s --comment --file <path|dir> [--compile-commands <compile_commands.json>]\n"
       "      [--marker <str>]\n"
       "  %s --strip --file <path|dir>\n"
       "  %s --mcp\n"
@@ -46,7 +47,8 @@ static void usage(const char *prog) {
       "  --write                  把产出的 edit 直接改写到目标文件（含跨文件\n"
       "                            friend 头文件）；stdout 仍输出 JSON 便于\n"
       "                            校验，写失败时退出码 1\n"
-      "  --compile-commands PATH  compile_commands.json 路径\n"
+      "  --compile-commands PATH  compile_commands.json 路径（省略则自 --file\n"
+      "                            所在目录逐级向上探测）\n"
       "  --help                   帮助\n",
       prog, prog, prog, prog);
 }
@@ -92,18 +94,25 @@ int main(int argc, const char **argv) {
   }
   // --strip：纯文本移除观测行，无需 compile_commands；文件/目录均可
   if (a.action == Action::kStrip) return emitOps(runStripOps(a));
+  // 未显式给 --compile-commands：自 --file 所在目录逐级向上探测
+  if (a.compileJson.empty()) a.compileJson = discoverCompileCommands(a.file);
   if (a.compileJson.empty()) {
-    std::fprintf(stderr, "error: need --compile-commands <path>\n");
+    std::fprintf(stderr,
+                 "error: need --compile-commands <path> (none found from %s "
+                 "upward)\n",
+                 a.file.c_str());
     usage(argv[0]);
     return 2;
   }
   // --comment：文件/目录统一走 ops（目录批量、单文件 AST/降级）。
-  if (a.action == Action::kComment) return emitOps(runCommentOps(a, argv[0], nullptr));
+  if (a.action == Action::kComment)
+    return emitOps(runCommentOps(a, argv[0], nullptr));
   // --inject 不支持目录（观测点必须单文件定位）
   {
     std::error_code fec;
     if (std::filesystem::is_directory(a.file, fec)) {
-      std::fprintf(stderr, "error: --inject requires a file, got directory: %s\n",
+      std::fprintf(stderr,
+                   "error: --inject requires a file, got directory: %s\n",
                    a.file.c_str());
       return 2;
     }

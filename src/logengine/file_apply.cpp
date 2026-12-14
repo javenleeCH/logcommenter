@@ -125,8 +125,8 @@ WriteResult applyEditsToFiles(const std::string &file,
     for (const TextEdit *e : es) {
       const int sl = e->start.line, el = e->end.line;
       if (sl < 1 || el < sl || static_cast<size_t>(el) > lines.size()) {
-        r.error = "edit position out of range: " + path + ":" +
-                  std::to_string(sl);
+        r.error =
+            "edit position out of range: " + path + ":" + std::to_string(sl);
         return r;
       }
       const size_t si = static_cast<size_t>(sl) - 1;
@@ -172,13 +172,14 @@ WriteResult applyEditsToFiles(const std::string &file,
         replacement.push_back(left + mid.front() + right);
       } else {
         replacement.push_back(left + mid.front());
-        for (size_t i = 1; i + 1 < mid.size(); ++i) replacement.push_back(mid[i]);
+        for (size_t i = 1; i + 1 < mid.size(); ++i)
+          replacement.push_back(mid[i]);
         replacement.push_back(mid.back() + right);
       }
       lines.erase(lines.begin() + static_cast<long>(si),
                   lines.begin() + static_cast<long>(ei) + 1);
-      lines.insert(lines.begin() + static_cast<long>(si),
-                   replacement.begin(), replacement.end());
+      lines.insert(lines.begin() + static_cast<long>(si), replacement.begin(),
+                   replacement.end());
     }
 
     std::string out = bom + joinLines(lines, crlf);

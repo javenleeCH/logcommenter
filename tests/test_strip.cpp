@@ -21,7 +21,8 @@ std::string readRaw(const std::string &path) {
 }  // namespace
 
 TEST_CASE(strip_middle_line) {
-  auto es = stripObsEdits("int a;\nstd::cout << \"[obs] a=\" << a << std::endl;\nint b;\n");
+  auto es = stripObsEdits(
+      "int a;\nstd::cout << \"[obs] a=\" << a << std::endl;\nint b;\n");
   EXPECT_EQ(static_cast<int>(es.size()), 1);
   EXPECT_EQ(es[0].start.line, 2);
   EXPECT_EQ(es[0].start.col, 1);
@@ -48,7 +49,8 @@ TEST_CASE(strip_multiple_and_keep_others) {
 }
 
 TEST_CASE(strip_commented_obs_removed) {
-  auto es = stripObsEdits("// std::cout << \"[obs] x=\" << x << std::endl;\nint y;\n");
+  auto es = stripObsEdits(
+      "// std::cout << \"[obs] x=\" << x << std::endl;\nint y;\n");
   EXPECT_EQ(static_cast<int>(es.size()), 1);
   EXPECT_EQ(es[0].start.line, 1);
 }
@@ -69,14 +71,13 @@ TEST_CASE(strip_no_match_empty) {
 
 TEST_CASE(strip_auto_include_removed) {
   // 引擎自动补的 include（// [obs-auto] 标记）与观测行一并删除
-  auto es = stripObsEdits(
-      "#include <utility>\n"
-      "#include <iostream> // [obs-auto]\n"
-      "int f() {\n"
-      "  int sum = 1;\n"
-      "  std::cout << \"[obs] sum=\" << sum << std::endl;\n"
-      "  return sum;\n"
-      "}\n");
+  auto es = stripObsEdits("#include <utility>\n"
+                          "#include <iostream> // [obs-auto]\n"
+                          "int f() {\n"
+                          "  int sum = 1;\n"
+                          "  std::cout << \"[obs] sum=\" << sum << std::endl;\n"
+                          "  return sum;\n"
+                          "}\n");
   EXPECT_EQ(static_cast<int>(es.size()), 2);
   EXPECT_EQ(es[0].start.line, 2);
   EXPECT_EQ(es[1].start.line, 5);
@@ -86,11 +87,13 @@ TEST_CASE(strip_write_roundtrip) {
   // 落盘往返：注入形态的文件经 strip + applyEditsToFiles 后还原
   std::string p = "strip_test_roundtrip.cpp";
   std::string orig = "int main() {\n  int x = 1;\n  return x;\n}\n";
-  std::string injected =
-      "int main() {\n  int x = 1;\n"
-      "  std::cout << \"[obs] x=\" << x << std::endl;\n"
-      "  return x;\n}\n";
-  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  std::string injected = "int main() {\n  int x = 1;\n"
+                         "  std::cout << \"[obs] x=\" << x << std::endl;\n"
+                         "  return x;\n}\n";
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
   auto r = applyEditsToFiles(p, stripObsEdits(injected));
   EXPECT_TRUE(r.ok);
   EXPECT_EQ_STR(readRaw(p), orig);
@@ -103,7 +106,10 @@ TEST_CASE(strip_write_crlf_preserved) {
   std::string p = "strip_test_crlf.cpp";
   std::string injected =
       "int a;\r\nstd::cout << \"[obs] a=\" << a;\r\nint b;\r\n";
-  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
   auto r = applyEditsToFiles(p, stripObsEdits(injected));
   EXPECT_TRUE(r.ok);
   EXPECT_EQ_STR(readRaw(p), "int a;\r\nint b;\r\n");
@@ -126,7 +132,10 @@ TEST_CASE(strip_trailing_code_joined) {
   EXPECT_EQ(es[0].start.col, 9);  // "  int x;" 长 8 → 行尾 col 9
   EXPECT_EQ(es[0].end.line, 3);
   EXPECT_TRUE(es[0].text.empty());
-  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
   auto r = applyEditsToFiles(p, es);
   EXPECT_TRUE(r.ok);
   EXPECT_EQ_STR(readRaw(p), "int main() {\n  int x; int y;\n}\n");
@@ -143,7 +152,10 @@ TEST_CASE(strip_trailing_code_iife_depth) {
       "  std::cout << \"[obs] v=\" << [&]{ std::ostringstream os; os << 1; "
       "return os.str(); }() << std::endl; int y;\n"
       "}\n";
-  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
   auto r = applyEditsToFiles(p, stripObsEdits(injected));
   EXPECT_TRUE(r.ok);
   EXPECT_EQ_STR(readRaw(p), "int main() {\n  int x; int y;\n}\n");
@@ -154,9 +166,11 @@ TEST_CASE(strip_trailing_code_crlf_and_eof) {
   // CRLF 保持 + 末行无换行形态。注入形态对应原文件 "int a; int b;"（同行），
   // 连接删除后还原为同行形态
   std::string p = "strip_test_trailing_crlf.cpp";
-  std::string injected =
-      "int a;\r\nstd::cout << \"[obs] a=\" << a; int b;\r\n";
-  { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << injected; }
+  std::string injected = "int a;\r\nstd::cout << \"[obs] a=\" << a; int b;\r\n";
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
   auto r = applyEditsToFiles(p, stripObsEdits(injected));
   EXPECT_TRUE(r.ok);
   EXPECT_EQ_STR(readRaw(p), "int a; int b;\r\n");
@@ -170,7 +184,8 @@ TEST_CASE(strip_trailing_code_crlf_and_eof) {
 
 TEST_CASE(strip_commented_obs_with_code_whole_line) {
   // 被注释掉的观测行：找不到语句结束（行注释），保持整行删除旧语义
-  auto es = stripObsEdits("// std::cout << \"[obs] x=\" << x; int y;\nint z;\n");
+  auto es =
+      stripObsEdits("// std::cout << \"[obs] x=\" << x; int y;\nint z;\n");
   EXPECT_EQ(static_cast<int>(es.size()), 1);
   EXPECT_EQ(es[0].start.line, 1);
   EXPECT_EQ(es[0].start.col, 1);

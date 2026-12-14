@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(logcommenter LANGUAGES CXX)
+project(logcommenter VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +24,7 @@ add_library(logcommenter_core
   src/logengine/text_edit.cpp
   src/logengine/compile_index.cpp
   src/logengine/args.cpp
+  src/logengine/discover.cpp
   src/logengine/preamble.cpp
   src/logengine/file_apply.cpp
   src/logengine/strip.cpp
@@ -39,9 +40,11 @@ add_executable(logcommenter_tests
   tests/test_text_edit.cpp
   tests/test_compile_index.cpp
   tests/test_args.cpp
+  tests/test_discover.cpp
   tests/test_preamble.cpp
   tests/test_file_apply.cpp
   tests/test_strip.cpp
+  tests/test_roundtrip.cpp
   tests/test_json.cpp
 )
 target_link_libraries(logcommenter_tests PRIVATE logcommenter_core)
@@ -75,7 +78,8 @@ if(LOGCOMMENTER_BUILD_AST)
     ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS} src)
   target_compile_definitions(logcommenter_engine PRIVATE
     ${LLVM_DEFINITIONS}
-    LOGC_LLVM_BIN_DIR="${LOGC_LLVM_BIN_DIR}")
+    LOGC_LLVM_BIN_DIR="${LOGC_LLVM_BIN_DIR}"
+    LOGCOMMENTER_VERSION="${PROJECT_VERSION}")
   # 静态库依赖通过 imported targets 传递（ClangConfig 已配置好头目录/依赖/系统库）。
   target_link_libraries(logcommenter_engine PUBLIC logcommenter_core
     clangTooling clangASTMatchers clangRewrite clangFrontend clangDriver

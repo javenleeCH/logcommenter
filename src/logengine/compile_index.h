@@ -28,8 +28,7 @@ class CompileIndex {
   bool build(const std::string &jsonPath, std::string *err = nullptr);
 
   // 查询某文件条目的字节区间；未命中返回 false
-  bool locate(const std::string &file, size_t *offset,
-              size_t *length) const;
+  bool locate(const std::string &file, size_t *offset, size_t *length) const;
 
   // 读取该文件的原始条目 JSON 文本（seek+read，不加载全量文件）。
   // file 可为相对路径：未精确命中时按"绝对路径 + 条目 directory 拼接"兜底匹配。

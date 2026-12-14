@@ -24,7 +24,7 @@
 #ifdef _WIN32
 #include <process.h>  // _getpid
 #else
-#include <unistd.h>   // getpid
+#include <unistd.h>  // getpid
 #endif
 
 #include "../logengine/preamble.h"
@@ -76,22 +76,17 @@ std::string writeSingleEntryDb(const std::string &entryJson) {
 
 // clang 的 resource-dir 语义：直接包含 include/ 的目录（标准布局
 // <prefix>/lib/clang/<version>）；内置头（stddef.h 等）只从 <resource-dir>/include
-// 查找，-isystem 对它们无效。因此 -resource-dir 必须指到版本目录一级，不能只给 exeDir。
-// 探测顺序：
-//   1. <exeDir>/lib/clang/<ver>        随包分发（release zip / CI 复制到 exe 旁）
-//   2. <LLVM 构建树>/lib/clang/<ver>   编译期 bake（clang-resource-headers 产出）
-//   3. <exeDir>                        兜底（目录存在，满足 clang 校验，但内置头缺失）
-// 版本目录名可能是完整版本（23.1.3，打包脚本）或仅 major（23，LLVM 构建树），
-// 优先精确匹配 CLANG_VERSION_STRING，否则接受任何含 include/stddef.h 的版本目录。
+// 查找，-isystem 对它们无效。因此 -resource-dir 必须指到版本目录一级，不能只给
+// exeDir。探测顺序与实现见 engine_pch.cpp 的 findResourceDir。
 // ---------------- 编译参数统一清洗 ----------------
 // ClangTool adjuster 共用：剥源文件重复 token / 剥写文件类参数（unix+MSVC）/
 // 注 resource-dir / 按 cl.exe 路径注入 MSVC STL 与 Windows SDK include。
 // replaceSourceWith 非空时把保留的那份源文件 token 换掉（PCH 构建用：
 // 对同一套编译参数解析 preamble.hpp 而不是主源文件）。
 CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
-                                        StringRef filename,
-                                        const std::string &rd,
-                                        const std::string &replaceSourceWith) {
+                                         StringRef filename,
+                                         const std::string &rd,
+                                         const std::string &replaceSourceWith) {
   std::vector<std::string> vec(args.begin(), args.end());
   std::string cur(filename.data(), filename.size());
   auto cleaned = stripSourceFileArg(vec, cur);
@@ -128,8 +123,8 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
     if (a == "-MF" || a == "-MT" || a == "-MQ" || a == "-o" ||
         a == "-serialize-diagnostic-file" || a == "/Fo" || a == "/Fe" ||
         a == "/Fp" || a == "/Yc" || a == "/Yu" || a == "/Yl") {
-      if (i + 1 < cleaned.size() &&
-          cleaned[i + 1][0] != '-' && cleaned[i + 1][0] != '/') {
+      if (i + 1 < cleaned.size() && cleaned[i + 1][0] != '-' &&
+          cleaned[i + 1][0] != '/') {
         // 值是独立 token 且形如值（不是下一个选项）
         if (a[0] == '-' || a == "/Fo" || a == "/Fe" || a == "/Fp" ||
             a == "/Yc" || a == "/Yu" || a == "/Yl") {
@@ -163,14 +158,16 @@ CommandLineArguments sanitizeCompileArgs(const CommandLineArguments &args,
     for (char c : bc) lower += (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
     if (lower == "cl.exe" || lower == "clang-cl.exe" || lower == "clang-cl") {
       fs2::path cp(cleaned[0]);
-      fs2::path ver = cp.parent_path().parent_path().parent_path().parent_path();
+      fs2::path ver =
+          cp.parent_path().parent_path().parent_path().parent_path();
       fs2::path msvcInc = ver / "include";  // ...\MSVC\<ver>\include (MSVC STL)
       std::error_code ec;
       if (fs2::is_directory(msvcInc, ec)) {
         // clang 处理 MSVC(CMake) command 时是 clang-cl 模式，只认 -imsvc / /external:I，
         // 不认 -isystem（会被忽略）。用 -imsvc 表示 MSVC include。
         out.push_back("-imsvc" + msvcInc.string());
-        fs2::path root = ver.parent_path().parent_path().parent_path();  // 工具链根
+        fs2::path root =
+            ver.parent_path().parent_path().parent_path();  // 工具链根
         fs2::path kits = root / "Windows Kits" / "10" / "Include";
         std::vector<fs2::path> sdkVers;
         ec.clear();
@@ -234,8 +231,8 @@ bool templateFallback(const CliArgs &args, std::vector<TextEdit> *edits,
       if (ln.find(args.marker) == std::string::npos) continue;
       // 已注释的行跳过（幂等；与 --comment 的 "// " 标记一致）
       size_t p = ln.find_first_not_of(" \t");
-      if (p != std::string::npos && ln[p] == '/' &&
-          p + 1 < ln.size() && ln[p + 1] == '/')
+      if (p != std::string::npos && ln[p] == '/' && p + 1 < ln.size() &&
+          ln[p + 1] == '/')
         continue;
       TextEdit e;
       e.start.line = static_cast<int>(i + 1);
@@ -285,7 +282,8 @@ bool templateFallback(const CliArgs &args, std::vector<TextEdit> *edits,
   std::string log, marker;
   if (!var.empty() && !args.tmpl.empty()) {
     // 降级路径同样套用自定义模板：无 AST，{expr} 统一地址形式、{type} 为空
-    log = renderObsTemplate(args.tmpl, var, "(const void*)&" + var, "", &marker);
+    log =
+        renderObsTemplate(args.tmpl, var, "(const void*)&" + var, "", &marker);
     if (marker.empty()) marker = log;
   } else if (!var.empty()) {
     // 变量模板：没有 AST 就不知道类型能否 <<；为保证插入后仍可编译，统一用
@@ -430,9 +428,9 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
 }
 
 bool runClangEngine(const CliArgs &args, const std::string &compileJson,
-                    const std::string &exePath,
-                    std::vector<TextEdit> *edits, std::string *err,
-                    std::string *warn, EngineSession *session) {
+                    const std::string &exePath, std::vector<TextEdit> *edits,
+                    std::string *err, std::string *warn,
+                    EngineSession *session) {
   if (session) {
     return runSessionEngine(*session, args, compileJson, exePath, edits, err,
                             warn);

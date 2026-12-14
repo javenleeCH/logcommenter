@@ -15,9 +15,10 @@ CliArgs parseVec(std::vector<const char *> v) {
 }  // namespace
 
 TEST_CASE(args_inject_full) {
-  std::vector<const char *> v = {"prog", "--inject", "--file", "a.cpp",
-                                 "--var", "x", "--position", "42:17",
-                                 "--compile-commands", "cc.json"};
+  std::vector<const char *> v = {"prog",       "--inject", "--file",
+                                 "a.cpp",      "--var",    "x",
+                                 "--position", "42:17",    "--compile-commands",
+                                 "cc.json"};
   auto a = parseVec(v);
   EXPECT_TRUE(a.error.empty());
   EXPECT_TRUE(a.action == Action::kInject);
@@ -30,9 +31,9 @@ TEST_CASE(args_inject_full) {
 }
 
 TEST_CASE(args_inject_friend) {
-  std::vector<const char *> v = {"prog", "--inject", "--file", "a.cpp",
-                                 "--var", "w", "--friend",
-                                 "--compile-commands", "cc.json"};
+  std::vector<const char *> v = {
+      "prog",     "--inject",           "--file", "a.cpp", "--var", "w",
+      "--friend", "--compile-commands", "cc.json"};
   auto a = parseVec(v);
   EXPECT_TRUE(a.error.empty());
   EXPECT_TRUE(a.friend_);
@@ -40,33 +41,34 @@ TEST_CASE(args_inject_friend) {
 
 TEST_CASE(args_friend_with_comment_tolerated) {
   // --friend 是 inject 专属语义；--comment 下解析不应报错（引擎忽略该开关）
-  std::vector<const char *> v = {"prog", "--comment", "--file", "a.cpp",
-                                 "--friend", "--compile-commands", "cc.json"};
+  std::vector<const char *> v = {"prog",   "--comment", "--file",
+                                 "a.cpp",  "--friend",  "--compile-commands",
+                                 "cc.json"};
   auto a = parseVec(v);
   EXPECT_TRUE(a.error.empty());
   EXPECT_TRUE(a.action == Action::kComment);
 }
 
 TEST_CASE(args_comment) {
-  std::vector<const char *> v = {"prog", "--comment", "--file", "a.cpp",
-                                 "--compile-commands", "cc.json"};
+  std::vector<const char *> v = {"prog",  "--comment",          "--file",
+                                 "a.cpp", "--compile-commands", "cc.json"};
   auto a = parseVec(v);
   EXPECT_TRUE(a.action == Action::kComment);
   EXPECT_TRUE(a.error.empty());
 }
 
 TEST_CASE(args_write_flag) {
-  std::vector<const char *> v = {"prog", "--inject", "--file", "a.cpp",
-                                 "--var", "x", "--write",
-                                 "--compile-commands", "cc.json"};
+  std::vector<const char *> v = {
+      "prog",    "--inject",           "--file", "a.cpp", "--var", "x",
+      "--write", "--compile-commands", "cc.json"};
   auto a = parseVec(v);
   EXPECT_TRUE(a.error.empty());
   EXPECT_TRUE(a.write);
 }
 
 TEST_CASE(args_write_off_by_default) {
-  std::vector<const char *> v = {"prog", "--comment", "--file", "a.cpp",
-                                 "--compile-commands", "cc.json"};
+  std::vector<const char *> v = {"prog",  "--comment",          "--file",
+                                 "a.cpp", "--compile-commands", "cc.json"};
   auto a = parseVec(v);
   EXPECT_TRUE(a.error.empty());
   EXPECT_FALSE(a.write);
@@ -78,8 +80,8 @@ TEST_CASE(args_marker_default_and_custom) {
                      "--compile-commands", "cc.json"});
   EXPECT_TRUE(d.error.empty());
   EXPECT_EQ_STR(d.marker, "pengtest");
-  auto c = parseVec({"prog", "--comment", "--file", "a.cpp",
-                     "--marker", "MYTAG", "--compile-commands", "cc.json"});
+  auto c = parseVec({"prog", "--comment", "--file", "a.cpp", "--marker",
+                     "MYTAG", "--compile-commands", "cc.json"});
   EXPECT_TRUE(c.error.empty());
   EXPECT_EQ_STR(c.marker, "MYTAG");
   // 缺值 / 空串必须报错而不是静默回退默认
@@ -145,8 +147,8 @@ TEST_CASE(args_strip_duplicate_source) {
       "/c",
       "/FoCMakeFiles\\sample.dir\\src\\main.cpp.obj",
       "/Iinc",
-      "D:\\codeSpace\\CDir\\vkdemo\\src\\main.cpp",   // command 里的（反斜杠绝对）
-      "D:/codeSpace/CDir/vkdemo/src/main.cpp"};        // ClangTool 注入的（正斜杠绝对）
+      "D:\\codeSpace\\CDir\\vkdemo\\src\\main.cpp",  // command 里的（反斜杠绝对）
+      "D:/codeSpace/CDir/vkdemo/src/main.cpp"};  // ClangTool 注入的（正斜杠绝对）
   auto out = stripSourceFileArg(in, "D:/codeSpace/CDir/vkdemo/src/main.cpp");
   // 保留一个 main.cpp，剥离另一个副本 → 7 - 1 = 6 项
   EXPECT_EQ(static_cast<int>(out.size()), 6);
@@ -154,7 +156,8 @@ TEST_CASE(args_strip_duplicate_source) {
   for (auto &s : out) {
     if (s.rfind("/Fo", 0) == 0) hasFo = true;
     if (s == "/Iinc") hasInc = true;
-    if (s.size() >= 8 && s.compare(s.size() - 8, 8, "main.cpp") == 0) keptSrc = true;
+    if (s.size() >= 8 && s.compare(s.size() - 8, 8, "main.cpp") == 0)
+      keptSrc = true;
   }
   EXPECT_TRUE(hasFo);
   EXPECT_TRUE(hasInc);
