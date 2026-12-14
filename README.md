@@ -212,10 +212,10 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：91 cases / 2882 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。
+- **单测**（`logcommenter_tests`）：101 cases / 2915 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除与重叠拒绝）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。另有引擎层单测（`logcommenter_engine_tests`，21 cases / 91 checks：编译参数清洗 / PCH 路径键 / resource-dir 探测 / 单条 db / 文本降级 / strip ops）。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
-  - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）；
-  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；双平台跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）；双平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / 多目标单趟 / write+strip 闭环 / 错误协议）。
+  - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）与**覆盖率门禁**（gcovr，`src/logengine` 行覆盖 ≥ 85，实测 91.8%）；
+  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；双平台跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 成员级展开 / 表达式级观测 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）；双平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / 多目标单趟 / write+strip 闭环 / 大文件缓存 AST 落盘 / 进度通知 / 错误协议）。
 - **工具链构建**（`.github/workflows/toolchain.yml`，手动触发，`build_type` 可选 release/debug）：把静态 LLVM/Clang 构建安装并打包，上传到 `toolchain-llvm-<ver>` release asset。
 
 ## 真实工程验证（skia-python / Skia）
