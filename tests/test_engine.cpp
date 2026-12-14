@@ -82,21 +82,35 @@ TEST_CASE(engine_sanitize_gcc_args) {
       mkArgs({"g++", "-std=c++17", "-I", "inc", "-c", "a.cpp", "-o", "a.o"}),
       "a.cpp", "/rd", "");
   // 源文件只保留一份；-o 及其值剥离；追加 -resource-dir
-  EXPECT_EQ(out.size(), 7u);
   EXPECT_EQ_STR(out[0], "g++");
-  EXPECT_EQ_STR(out[5], "a.cpp");
-  EXPECT_EQ_STR(out[6], "-resource-dir=/rd");
   EXPECT_FALSE(contains(out, "-o"));
   EXPECT_FALSE(contains(out, "a.o"));
+  EXPECT_TRUE(contains(out, "a.cpp"));
+  EXPECT_TRUE(contains(out, "-resource-dir=/rd"));
+#if defined(__APPLE__)
+  // macOS 额外补 `-target <triple>`（见 sanitizeCompileArgs）
+  EXPECT_TRUE(contains(out, "-target"));
+  EXPECT_EQ(out.size(), 9u);
+#else
+  EXPECT_EQ(out.size(), 7u);
+  EXPECT_EQ_STR(out[5], "a.cpp");
+  EXPECT_EQ_STR(out[6], "-resource-dir=/rd");
+#endif
 }
 
 TEST_CASE(engine_sanitize_dep_file_args) {
   auto out = sanitizeCompileArgs(
       mkArgs({"clang++", "-MMD", "-MF", "dep.d", "-MT", "tgt", "-MG", "x.cpp"}),
       "x.cpp", "", "");
-  EXPECT_EQ(out.size(), 2u);
   EXPECT_EQ_STR(out[0], "clang++");
+  EXPECT_TRUE(contains(out, "x.cpp"));
+#if defined(__APPLE__)
+  EXPECT_TRUE(contains(out, "-target"));
+  EXPECT_EQ(out.size(), 4u);
+#else
+  EXPECT_EQ(out.size(), 2u);
   EXPECT_EQ_STR(out[1], "x.cpp");
+#endif
 }
 
 TEST_CASE(engine_sanitize_arch_args) {
@@ -106,12 +120,19 @@ TEST_CASE(engine_sanitize_arch_args) {
       sanitizeCompileArgs(mkArgs({"clang++", "-arch", "arm64", "-arch=x86_64",
                                   "-std=c++17", "a.cpp"}),
                           "a.cpp", "", "");
-  EXPECT_EQ(out.size(), 3u);
   EXPECT_FALSE(contains(out, "-arch"));
   EXPECT_FALSE(contains(out, "arm64"));
   EXPECT_FALSE(contains(out, "-arch=x86_64"));
   EXPECT_TRUE(contains(out, "-std=c++17"));
   EXPECT_TRUE(contains(out, "a.cpp"));
+#if defined(__APPLE__)
+  // macOS：按被剥离的 -arch 补显式 -target（最后一个 -arch 生效，与驱动一致）
+  EXPECT_TRUE(contains(out, "-target"));
+  EXPECT_TRUE(contains(out, "x86_64-apple-macosx"));
+  EXPECT_EQ(out.size(), 5u);
+#else
+  EXPECT_EQ(out.size(), 3u);
+#endif
 }
 
 TEST_CASE(engine_sanitize_msvc_args) {
