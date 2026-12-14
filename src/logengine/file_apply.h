@@ -5,7 +5,8 @@
 //   - 区间替换 start<end：[start,end) 换成 text（--strip 整行删除 text 为空）；
 //   - col 是 1-based UTF-8 字节列，col = 行字节长+1 表示行尾；
 //   - 多条 edit 同文件内按位置降序应用，行号互不影响；
-//   - 保持原文件行尾风格（CRLF/LF）与 UTF-8 BOM；
+//   - 区间 edit（start<end）必须互不重叠，重叠直接报错（不写坏文件）；
+//   - 逐行保留原文件行尾符（CRLF/LF 混用也不归一）与 UTF-8 BOM；
 //   - e.file 非空时写该文件（friend 跨文件注入），空写主文件。
 // 纯逻辑（文件 IO 但零 Clang 依赖），可独立单测。
 #include <string>

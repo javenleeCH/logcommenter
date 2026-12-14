@@ -11,6 +11,7 @@ E2E 原本把 sample.cpp / fixture 的位置写死（如 --position 10:8），�
 注释与字符串字面量先被掩码成空格（保持列位置不变），块注释状态跨行跟踪。
 
 用法: python3 tools/e2e_locate.py <file> <ident> <decl|ref>
+      python3 tools/e2e_locate.py <file> <text> find [nth] [offset]
 """
 import re
 import sys
@@ -89,10 +90,38 @@ def locate(path, ident, kind="decl"):
     raise LookupError("%s: no %s occurrence of %r" % (path, kind, ident))
 
 
+def find_text(path, text, nth=1, offset=0):
+    """第 nth 次出现 text 的位置（1-based）；列再偏移 offset 字节（用于落在表达式
+    内的某个 token 上，如成员名 / '[' / '*'）。注释与字符串字面量已掩码。"""
+    if nth < 1:
+        raise ValueError("nth must be >= 1")
+    seen = 0
+    in_block = False
+    with open(path, encoding="utf-8", newline="") as f:
+        for lineno, raw in enumerate(f, 1):
+            masked, in_block = _mask(raw.rstrip("\r\n"), in_block)
+            start = 0
+            while True:
+                i = masked.find(text, start)
+                if i < 0:
+                    break
+                seen += 1
+                if seen == nth:
+                    col = len(raw[:i + offset].encode("utf-8")) + 1
+                    return lineno, col
+                start = i + 1
+    raise LookupError("%s: %r occurrence #%d not found" % (path, text, nth))
+
+
 def main(argv):
-    if len(argv) != 4 or argv[3] not in ("decl", "ref"):
+    if len(argv) >= 4 and argv[3] == "find":
+        nth = int(argv[4]) if len(argv) > 4 else 1
+        offset = int(argv[5]) if len(argv) > 5 else 0
+        line, col = find_text(argv[1], argv[2], nth, offset)
+    elif len(argv) == 4 and argv[3] in ("decl", "ref"):
+        line, col = locate(argv[1], argv[2], argv[3])
+    else:
         sys.exit(__doc__)
-    line, col = locate(argv[1], argv[2], argv[3])
     print("%d:%d" % (line, col))
 
 

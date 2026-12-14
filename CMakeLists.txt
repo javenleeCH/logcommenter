@@ -92,6 +92,16 @@ if(LOGCOMMENTER_BUILD_AST)
   add_executable(logcommenter src/main.cpp)
   target_link_libraries(logcommenter PRIVATE logcommenter_engine logcommenter_core)
 
+  # ---- 4. 引擎层单测（需 AST 构建）：不起 clang 解析的纯逻辑与降级路径 ----
+  add_executable(logcommenter_engine_tests
+    tests/test_main.cpp
+    tests/test_engine.cpp)
+  target_include_directories(logcommenter_engine_tests PRIVATE
+    ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS} src)
+  target_compile_definitions(logcommenter_engine_tests PRIVATE ${LLVM_DEFINITIONS})
+  target_link_libraries(logcommenter_engine_tests PRIVATE logcommenter_engine)
+  add_test(NAME engine_tests COMMAND logcommenter_engine_tests)
+
   # 样例源码目标：让 sample.cpp 进入 compile_commands.json
   add_executable(logcommenter_sample src/sample.cpp)
   target_include_directories(logcommenter_sample PRIVATE ${LLVM_INCLUDE_DIRS})

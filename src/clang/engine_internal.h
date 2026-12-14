@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,6 +55,9 @@ struct PchPaths {
 
 std::string readAllBytes(const std::string &path);
 std::string writeSingleEntryDb(const std::string &entryJson);
+// 探测 base 下的 resource-dir：<base>/lib/clang/<ver>（含 include/stddef.h；
+// 精确匹配 CLANG_VERSION_STRING 优先，否则任意版本目录）。未命中返回空串。
+std::string probeResourceDirUnder(const std::filesystem::path &base);
 std::string findResourceDir(const std::string &exePath, std::string *err);
 clang::tooling::CommandLineArguments sanitizeCompileArgs(
     const clang::tooling::CommandLineArguments &args, llvm::StringRef filename,

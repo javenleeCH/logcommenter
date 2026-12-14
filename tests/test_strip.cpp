@@ -192,3 +192,81 @@ TEST_CASE(strip_commented_obs_with_code_whole_line) {
   EXPECT_EQ(es[0].end.line, 2);
   EXPECT_EQ(es[0].end.col, 1);
 }
+
+// ---- 重叠 edit 回归：合并类删除锚定到"前一条存活行"，区间合并 ----
+
+TEST_CASE(strip_whole_then_connect_keeps_trailing_code) {
+  // 整行删除的观测行后紧跟带尾随代码的观测行（两趟注入可达）：尾随代码不能丢
+  std::string p = "strip_test_overlap_connect.cpp";
+  std::string injected =
+      "int x;\n"
+      "  std::cout << \"[obs] line 2\" << std::endl;\n"
+      "  std::cout << \"[obs] x=\" << x << std::endl; int y;\n";
+  auto es = stripObsEdits(injected);
+  EXPECT_EQ(static_cast<int>(es.size()), 1);
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
+  auto r = applyEditsToFiles(p, es);
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int x; int y;\n");
+  EXPECT_TRUE(stripObsEdits(readRaw(p)).empty());
+  std::remove(p.c_str());
+}
+
+TEST_CASE(strip_adjacent_obs_eof_no_newline) {
+  // 相邻两条独立观测行 + 末行无换行：合并为一条 edit（上一存活行行尾 → 文件尾）
+  std::string p = "strip_test_overlap_eof.cpp";
+  std::string injected = "int x = 1, y = 2;\n"
+                         "std::cout << \"[obs] x=\" << x << std::endl;\n"
+                         "std::cout << \"[obs] y=\" << y << std::endl;";
+  auto es = stripObsEdits(injected);
+  EXPECT_EQ(static_cast<int>(es.size()), 1);
+  EXPECT_EQ(es[0].start.line, 1);
+  EXPECT_EQ(es[0].start.col, 18);  // "int x = 1, y = 2;" 长 17 → 行尾 col 18
+  EXPECT_EQ(es[0].end.line, 3);
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
+  auto r = applyEditsToFiles(p, es);
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int x = 1, y = 2;");
+  EXPECT_TRUE(stripObsEdits(readRaw(p)).empty());
+  std::remove(p.c_str());
+}
+
+TEST_CASE(strip_connect_chain_keeps_each_trailing_code) {
+  // 连续连接删除：每条锚定在前一条连接行的行尾（各自尾随代码都保留）
+  std::string p = "strip_test_chain.cpp";
+  std::string injected = "int a;\n"
+                         "std::cout << \"[obs] a=\" << a << std::endl; int b;\n"
+                         "std::cout << \"[obs] b=\" << b << std::endl; int c;\n"
+                         "std::cout << \"[obs] c=\" << c << std::endl;\n";
+  auto es = stripObsEdits(injected);
+  EXPECT_EQ(static_cast<int>(es.size()), 3);
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
+  auto r = applyEditsToFiles(p, es);
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int a; int b; int c;\n");
+  std::remove(p.c_str());
+}
+
+TEST_CASE(strip_mixed_eol_restores_bytes) {
+  // 混合行尾：逐行保留行尾符，strip 只删观测行
+  std::string p = "strip_test_mixed_eol.cpp";
+  std::string injected =
+      "int a;\nstd::cout << \"[obs] a=\" << a << std::endl;\nint b;\r\n";
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << injected;
+  }
+  auto r = applyEditsToFiles(p, stripObsEdits(injected));
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int a;\nint b;\r\n");
+  std::remove(p.c_str());
+}

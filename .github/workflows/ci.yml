@@ -57,6 +57,20 @@ jobs:
           cmake --build ${{ matrix.build_dir }} --target logcommenter_bench
           python3 tools/bench_big_cc.py ${{ matrix.build_dir }}/logcommenter_bench 300
 
+      # 覆盖率（仅 Linux，core）：gcc --coverage + gcovr，统计 src/logengine 行覆盖。
+      # 下限是棘轮门槛（防止回落），覆盖提升后同步上调。
+      - name: Coverage gate (core, gcov)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B build/cov -DLOGCOMMENTER_BUILD_AST=OFF \
+            -DCMAKE_CXX_FLAGS=--coverage -DCMAKE_EXE_LINKER_FLAGS=--coverage
+          cmake --build build/cov --target logcommenter_tests
+          ./build/cov/logcommenter_tests
+          python3 -m venv /tmp/cov-venv
+          /tmp/cov-venv/bin/pip install --quiet gcovr
+          /tmp/cov-venv/bin/gcovr --root . --filter src/logengine \
+            --print-summary --fail-under-line 70
+
   # VSCode 插件薄壳（TypeScript）：tsc 编译 + 协议层单测（node 内置 runner，秒级）
   plugin:
     name: plugin (vscode)
@@ -127,7 +141,7 @@ jobs:
         shell: bash
 
       - name: Build tests
-        run: cmake --build ${{ matrix.build_dir }} --target logcommenter_tests
+        run: cmake --build ${{ matrix.build_dir }} --target logcommenter_tests logcommenter_engine_tests
         shell: bash
 
       - name: Run unit tests

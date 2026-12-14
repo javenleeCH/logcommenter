@@ -720,9 +720,12 @@ void checkSample(const Sample &s, uint64_t seed, Coverage *cov, Stats *st) {
   const bool hasObs = s.obsLines > 0 && !hasMarker(s.orig);
   const bool restored = r.ok && r.restored == s.orig;
   const int markerLines = r.ok ? countMarkerLines(r.injected) : -1;
-  const bool oneEditPerLine = r.ok &&
-                              static_cast<int>(r.edits.size()) == markerLines &&
-                              markerLines == s.obsLines;
+  // 每条观测行都被覆盖：重叠的删除在 strip 侧合并成一条 edit（整行删除 + 紧随的
+  // 连接删除 / 末行合并），所以 edit 数 ≤ 观测行数。
+  const bool oneEditPerLine =
+      r.ok && !r.edits.empty() &&
+      r.edits.size() <= static_cast<size_t>(markerLines) &&
+      markerLines == s.obsLines;
   const bool idempotent = r.ok && stripObsEdits(stripBom(r.restored)).empty();
   if (r.ok && lastLineIsObsNoNewline(r.injected)) ++cov->obsLastLineNoNewline;
   if (!r.ok || !hasObs || !restored || !oneEditPerLine || !idempotent) {
@@ -914,9 +917,9 @@ TEST_CASE(roundtrip_fixed_engine_forms) {
   std::remove(kTmpPath);
 }
 
-// ---- 已知缺口（characterization）：当前 strip / file_apply 不还原的形态 ----
+// ---- 已知缺口（characterization）：当前 strip 仍不还原的形态 ----
 // 断言的是**当前行为**而非期望行为：修复对应缺陷后需同步更新 / 删除这些用例。
-// 每条都是可达的引擎产物，最小复现见注释。
+// 重叠 edit 与混合行尾两类已修复，回归断言见 roundtrip_overlap_and_mixed_eol。
 TEST_CASE(roundtrip_known_gaps) {
   int edits = 0;
   bool ok = false;
@@ -935,34 +938,7 @@ TEST_CASE(roundtrip_known_gaps) {
                        "  os << v; return os.str(); }() << std::endl;\n");
   }
 
-  // 2) 整行删除的观测行后面紧跟连接删除的观测行（两趟注入：第一趟 --var x 在
-  //    "int x; int y;" 上产出带尾随代码的观测行；第二趟 --position 落在该观测行
-  //    的非变量 token 上 → 整行兜底在其前再插一行；或第二趟换自定义模板对同一
-  //    变量再注入）。两条 edit 重叠：连接删除从上一行行尾删起，而上一行整行
-  //    被删 → 尾随代码 int y; 丢失。
-  {
-    const std::string injected =
-        "int x;\n"
-        "  std::cout << \"[obs] line 2\" << std::endl;\n"
-        "  std::cout << \"[obs] x=\" << x << std::endl; int y;\n";
-    const std::string got = probeStrip(injected, &edits, &ok);
-    EXPECT_TRUE(ok);
-    EXPECT_EQ(edits, 2);
-    EXPECT_EQ_STR(got, "int x;\n");
-  }
-
-  // 3) 混合行尾：file_apply 只要文件里出现一处 CRLF，写回时所有换行都按 CRLF
-  //    拼接 → 与注入前（LF + CRLF 混合）字节不等，strip 顺带改了无关行的行尾。
-  {
-    const std::string injected =
-        "int a;\nstd::cout << \"[obs] a=\" << a << std::endl;\nint b;\r\n";
-    const std::string got = probeStrip(injected, &edits, &ok);
-    EXPECT_TRUE(ok);
-    EXPECT_EQ(edits, 1);
-    EXPECT_EQ_STR(got, "int a;\r\nint b;\r\n");
-  }
-
-  // 4) 自定义模板在观测语句之后还有内容（第二条语句 / 行尾注释）：strip 把
+  // 2) 自定义模板在观测语句之后还有内容（第二条语句 / 行尾注释）：strip 把
   //    ';' 之后的一切都当作"被带走的同行代码"拼回上一行 → 模板多余内容留在文件里。
   {
     const std::string got = probeStrip(
@@ -979,20 +955,48 @@ TEST_CASE(roundtrip_known_gaps) {
     EXPECT_EQ_STR(got, "int x; // note\n");
   }
 
-  // 5) 相邻两条独立观测行 + 末行无换行（单趟可达：多声明符 "int x = 1, y = 2;"
-  //    位于无换行的末行，两条观测插在同一位置）。末行无换行的那条 edit 从上一行
-  //    行尾删起，把两行并成一行（行数 -1）；上一行自己的整行删除 [L:1, L+1:1)
-  //    的 end 行号随即越界 → applyEditsToFiles 整批报 "out of range"，文件原样
-  //    未改（--strip --write 直接失败）。与 2) 同源：strip 的两条 edit 重叠。
+  std::remove(kTmpPath);
+}
+
+// ---- 已修缺陷的回归：重叠 edit 与混合行尾 ----
+TEST_CASE(roundtrip_overlap_and_mixed_eol) {
+  int edits = 0;
+  bool ok = false;
+
+  // 整行删除的观测行后紧跟连接删除的观测行（两趟注入可达）：锚点前移到前一条
+  // 存活行，两条 edit 合并 → 尾随代码拼回，不再丢失。
+  {
+    const std::string injected =
+        "int x;\n"
+        "  std::cout << \"[obs] line 2\" << std::endl;\n"
+        "  std::cout << \"[obs] x=\" << x << std::endl; int y;\n";
+    const std::string got = probeStrip(injected, &edits, &ok);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(edits, 1);
+    EXPECT_EQ_STR(got, "int x; int y;\n");
+  }
+
+  // 混合行尾：逐行保留行尾符，strip 只删观测行，不改无关行的行尾。
+  {
+    const std::string injected =
+        "int a;\nstd::cout << \"[obs] a=\" << a << std::endl;\nint b;\r\n";
+    const std::string got = probeStrip(injected, &edits, &ok);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(edits, 1);
+    EXPECT_EQ_STR(got, "int a;\nint b;\r\n");
+  }
+
+  // 相邻两条独立观测行 + 末行无换行（多声明符位于无换行末行）：合并为一条
+  // edit，从前一条存活行行尾删到文件尾，不再整批 "out of range"。
   {
     const std::string injected =
         "int x = 1, y = 2;\n"
         "std::cout << \"[obs] x=\" << x << std::endl;\n"
         "std::cout << \"[obs] y=\" << y << std::endl;";
     const std::string got = probeStrip(injected, &edits, &ok);
-    EXPECT_FALSE(ok);
-    EXPECT_EQ(edits, 2);
-    EXPECT_EQ_STR(got, injected);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(edits, 1);
+    EXPECT_EQ_STR(got, "int x = 1, y = 2;");
   }
 
   std::remove(kTmpPath);

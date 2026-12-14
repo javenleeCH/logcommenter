@@ -22,6 +22,9 @@
   N. --template 自定义模板：cerr 渲染、apply 后可编译、同模板幂等、strip 可移除
   O. 主文件无 <iostream>：自动补 include（[obs-auto] 标记）、apply 后可编译、
      幂等、strip 连自动 include 一起字节级还原
+  P. 表达式级观测（expr_sample.cpp，position 模式）：成员访问 / 下标 / 解引用；
+     纯左值约束（拒绝自增等不纯表达式）、最内层优先、变量 token 走变量路径；
+     apply 后可编译、幂等、strip 字节级还原
 
 """
 import glob
@@ -30,6 +33,9 @@ import os
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_locate import find_text  # noqa: E402
 
 
 def fail(msg):
@@ -574,6 +580,111 @@ def main():
         fail("strip did not restore bytes (auto include left behind?)")
     os.remove(oapplied)
     clean(cc_o, cc_oa)
+
+    # P) 表达式级观测（position 模式）：成员访问 / 下标 / 解引用。约束：只观测
+    #    可安全重复求值的纯左值；位置落在变量 token 上走变量路径；同位置取最内层；
+    #    观测行插在所在最内层简单语句之后。
+    esrc = os.path.join(e2e_dir, "expr_sample.cpp")
+    cc_e = os.path.join(e2e_dir, "cc_expr.json")
+    with open(cc_e, "w", encoding="utf-8") as f:
+        json.dump([{"file": esrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, esrc)}], f)
+
+    def expr_pos(needle, offset=0, path=esrc):
+        return "%d:%d" % find_text(path, needle, 1, offset)
+
+    def expr_edits(pos, path=esrc, cc=cc_e):
+        d = run(exe, ["--inject", "--file", path, "--position", pos,
+                      "--compile-commands", cc])
+        if isinstance(d, list):
+            fail("expr inject should stay single-file: %s" % json.dumps(d))
+        return d["edits"]
+
+    def expect_one(edits, text, label):
+        if len(edits) != 1 or edits[0]["text"] != text:
+            fail("expr %s: expected 1 edit %r, got %s" %
+                 (label, text, json.dumps(edits)))
+
+    # 成员名 value → 最内层 o.inner.value（int 流式）
+    expect_one(expr_edits(expr_pos("o.inner.value", len("o.inner."))),
+               "\n  std::cout << \"[obs] o.inner.value=\" << o.inner.value << "
+               "std::endl;", "member value")
+    # 成员名 inner → 最内层 o.inner（Inner 不可流式 → 地址兜底 + 类型名）
+    expect_one(expr_edits(expr_pos("o.inner.value", len("o."))),
+               "\n  std::cout << \"[obs] o.inner (ptr)=\" << "
+               "(const void*)&(o.inner) << \" type=Inner\" << std::endl;",
+               "member inner")
+    # 数组成员 arr → int[3] 不可流式 → 地址兜底
+    expect_one(expr_edits(expr_pos("o.arr[i]", len("o."))),
+               "\n  std::cout << \"[obs] o.arr (ptr)=\" << "
+               "(const void*)&(o.arr) << \" type=int[3]\" << std::endl;",
+               "array member")
+    # 下标 '[' → o.arr[i]（元素 int 流式）
+    expect_one(expr_edits(expr_pos("o.arr[i]", len("o.arr"))),
+               "\n  std::cout << \"[obs] o.arr[i]=\" << o.arr[i] << "
+               "std::endl;", "subscript")
+    # 解引用 '*' → *p
+    expect_one(expr_edits(expr_pos("= *p", len("= "))),
+               "\n  std::cout << \"[obs] *p=\" << *p << std::endl;", "deref")
+    # 不纯表达式 v[idx++]（自增）→ 不观测；无其他命中 → 整行兜底
+    e = expr_edits(expr_pos("v[idx++]", len("v")))
+    if len(e) != 1 or "[obs] line " not in e[0]["text"]:
+        fail("impure expr must not be observed: %s" % json.dumps(e))
+    # 位置落在变量 token 上（o.arr[i] 的 i）→ 变量路径：观测 i 的声明处
+    e = expr_edits(expr_pos("o.arr[i]", len("o.arr[")))
+    if len(e) != 1 or "[obs] i=" not in e[0]["text"]:
+        fail("position on var token must use var path: %s" % json.dumps(e))
+    # 容器成员 o.nums → 内容打印 IIFE + <sstream> include edit
+    d = run(exe, ["--inject", "--file", esrc, "--position",
+                  expr_pos("o.nums.size()", len("o.")),
+                  "--compile-commands", cc_e])
+    t = json.dumps(d)
+    if "o.nums" not in t or "_e0" not in t or "#include <sstream>" not in t:
+        fail("container member observation wrong: %s" % t)
+
+    # 逐个形态注入到副本 → 可编译；重复注入幂等；strip 字节级还原
+    eapplied = os.path.join(e2e_dir, "expr_applied.cpp")
+    shutil.copyfile(esrc, eapplied)
+    cc_ea = os.path.join(e2e_dir, "cc_expr_applied.json")
+    with open(cc_ea, "w", encoding="utf-8") as f:
+        json.dump([{"file": eapplied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, eapplied)}], f)
+    expr_forms = (("o.inner.value", len("o.inner.")),
+                  ("o.arr[i]", len("o.arr")),
+                  ("= *p", len("= ")),
+                  ("o.nums.size()", len("o.")))
+    for needle, off in expr_forms:
+        pos = expr_pos(needle, off, eapplied)
+        edits = expr_edits(pos, eapplied, cc_ea)
+        if not edits:
+            fail("expr inject on copy produced nothing: %s" % needle)
+        content = apply_edits(eapplied, edits)
+        with open(eapplied, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
+                        eapplied], capture_output=True, text=True,
+                       encoding="utf-8")
+    if r.returncode != 0:
+        fail("expr applied copy does not compile:\n%s\n%s" % (r.stdout, r.stderr))
+    for needle, off in expr_forms:
+        pos = expr_pos(needle, off, eapplied)
+        if expr_edits(pos, eapplied, cc_ea):
+            fail("expr inject not idempotent: %s" % needle)
+    # 变量 token 位置（o.arr[i] 的 i）在位置模式下同样幂等：已观测过不得再走
+    # 整行兜底（否则重复调用会多出 "[obs] line N"）
+    pos_i = expr_pos("o.arr[i]", len("o.arr["), eapplied)
+    run(exe, ["--inject", "--file", eapplied, "--position", pos_i,
+              "--compile-commands", cc_ea, "--write"])
+    # 写入后行号后移，重新定位再验证幂等
+    if expr_edits(expr_pos("o.arr[i]", len("o.arr["), eapplied), eapplied, cc_ea):
+        fail("position-mode var inject not idempotent")
+    run(exe, ["--strip", "--file", eapplied, "--write"])
+    if open(eapplied, "rb").read() != open(esrc, "rb").read():
+        fail("expr strip did not restore bytes")
+    os.remove(eapplied)
+    clean(cc_e, cc_ea)
 
     clean(hdr_e2e, applied, cc_path, applied_cc)
     print("E2E B-group (lookup/friend/multi-file/idempotent/fallback) OK")

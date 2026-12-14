@@ -231,3 +231,48 @@ TEST_CASE(file_apply_same_line_multi_edits) {
   EXPECT_EQ_STR(readRaw(p), "a1b2cdef\n");
   cleanup({p});
 }
+
+TEST_CASE(file_apply_mixed_eol_preserved) {
+  // 混合行尾：只改被 edit 触及的行，其余行的行尾符原样保留（不归一）
+  std::string p = tmpPath("mixed.cpp");
+  writeRaw(p, "int a;\nOBS;\nint b;\r\nint c;\n");
+  TextEdit d = mkEdit(2, 1, "");
+  d.end.line = 3;
+  d.end.col = 1;
+  auto r = applyEditsToFiles(p, {d});
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "int a;\nint b;\r\nint c;\n");
+  cleanup({p});
+}
+
+TEST_CASE(file_apply_insert_uses_target_line_eol) {
+  // 多行插入：换行风格跟随目标行（CRLF 行插出 CRLF，LF 行插出 LF）
+  std::string p = tmpPath("eol_target.cpp");
+  writeRaw(p, "a\r\nb\n");
+  auto r = applyEditsToFiles(p, {mkEdit(1, 2, "X\nY"), mkEdit(2, 2, "Z\nW")});
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ_STR(readRaw(p), "aX\r\nY\r\nbZ\nW\n");
+  cleanup({p});
+}
+
+TEST_CASE(file_apply_overlapping_edits_rejected) {
+  // 区间 edit 重叠 → 报错且不写文件（不静默丢代码）
+  std::string p = tmpPath("overlap.cpp");
+  const std::string orig = "abcdef\n";
+  writeRaw(p, orig);
+  TextEdit a = mkEdit(1, 2, "");
+  a.end.line = 1;
+  a.end.col = 5;
+  TextEdit b = mkEdit(1, 4, "");
+  b.end.line = 1;
+  b.end.col = 6;
+  auto r = applyEditsToFiles(p, {a, b});
+  EXPECT_FALSE(r.ok);
+  EXPECT_CONTAINS(r.error, "overlapping");
+  EXPECT_EQ_STR(readRaw(p), orig);
+  // 同一位置的多条纯插入不算重叠（后产出的在前面）
+  auto r2 = applyEditsToFiles(p, {mkEdit(1, 3, "1"), mkEdit(1, 3, "2")});
+  EXPECT_TRUE(r2.ok);
+  EXPECT_EQ_STR(readRaw(p), "ab21cdef\n");
+  cleanup({p});
+}

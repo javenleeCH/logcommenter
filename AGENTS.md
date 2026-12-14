@@ -148,6 +148,15 @@
   的 E2E 覆盖（应用 edit 后重新注入不产生新 edit）。
 - 对象观测优先级：有 `operator<<` 直接流式；用户可改类走 friend 注入（需用户显式确认，
   改头文件有副作用）；第三方/系统类型回退地址打印。
+- 表达式级观测（position 模式）：`--position` 落在 `obj.field` / `p->field` / `arr[i]` /
+  `*p` 上时观测该表达式（`engine_match.cpp` 的 `handleExpr`/`emitExpr`）。只接受可安全
+  重复求值的纯左值（成员访问 / 内建下标 / 解引用，无调用、赋值、自增自减、重载运算符）；
+  位置落在变量 token 上让位给变量路径；同一位置取最内层；插入点 = 所在最内层简单语句
+  （表达式语句 / DeclStmt / ReturnStmt，父为 CompoundStmt）结尾 `;` 之后——节点 end 口径
+  不一（Expr / ReturnStmt 不含 `;`），用 `Lexer::getRawToken`（**返回 true 表示失败**）+
+  `findNextToken` 统一。声明的位置命中只看变量名 token（不含初始化器）。
+  `Collector::posHit`：位置命中过目标就不再走整行兜底（否则已注入的文件重复调用会多出
+  `[obs] line N`，破坏幂等）。回归：e2e_bgroup P 组。
 - 两份规划文档（本地 md 与飞书）均已同步为 LLVM/Clang 23.1.3（预编译静态工具链，find_package 消费）。
 
 ## clang resource-dir（核心坑，曾造成连续十余次 CI 失败）

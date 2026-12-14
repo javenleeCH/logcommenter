@@ -39,33 +39,34 @@ bool writeFileBytes(const std::string &path, const std::string &data,
   return true;
 }
 
-// 切行（保留行尾符在行尾，便于按字节列定位 + 原样回写行尾风格）。
-// 文件以 \n 结尾时末尾会有一个空串行，拼接时自然还原。
-void splitLines(const std::string &data, std::vector<std::string> *lines,
-                bool *crlf) {
-  *crlf = data.find("\r\n") != std::string::npos;
+// 一行 = 内容 + 原始行尾符。行尾符逐行保留：混合行尾（部分 LF、部分 CRLF）的
+// 文件不被归一，无关行字节不变。
+struct Line {
+  std::string content;
+  std::string term;  // "\n" / "\r\n" / ""（末行无换行）
+};
+
+// 切行（保留每行自己的行尾符）。文件以 \n 结尾时末尾会有一个空行（term 为空），
+// 拼接时自然还原。孤立的 \r（老 Mac 风格、无 \n）留在 content 里原样保留。
+void splitLines(const std::string &data, std::vector<Line> *lines) {
   lines->clear();
-  std::string cur;
+  size_t start = 0;
   for (size_t i = 0; i < data.size(); ++i) {
-    char c = data[i];
-    if (c == '\n') {
-      if (!cur.empty() && cur.back() == '\r') cur.pop_back();
-      lines->push_back(cur);
-      cur.clear();
-    } else {
-      cur += c;
+    if (data[i] != '\n') continue;
+    size_t end = i;
+    std::string term = "\n";
+    if (end > start && data[end - 1] == '\r') {
+      --end;
+      term = "\r\n";
     }
+    lines->push_back({data.substr(start, end - start), term});
+    start = i + 1;
   }
-  lines->push_back(cur);  // 最后一段（可能带 \r，无 \n 的老 Mac 风格行尾）
+  lines->push_back({data.substr(start), ""});
 }
 
-std::string joinLines(const std::vector<std::string> &lines, bool crlf) {
-  std::string out;
-  for (size_t i = 0; i < lines.size(); ++i) {
-    out += lines[i];
-    if (i + 1 < lines.size()) out += crlf ? "\r\n" : "\n";
-  }
-  return out;
+bool posLess(const Position &a, const Position &b) {
+  return a.line < b.line || (a.line == b.line && a.col < b.col);
 }
 
 }  // namespace
@@ -106,15 +107,39 @@ WriteResult applyEditsToFiles(const std::string &file,
       data = data.substr(3);
     }
 
-    // 行切分 + 降序应用
-    std::vector<std::string> lines;
-    bool crlf = false;
-    splitLines(data, &lines, &crlf);
+    std::vector<Line> lines;
+    splitLines(data, &lines);
+    // 插入文本的换行风格跟随目标行；目标行是末行（无行尾符）时用文件里出现过
+    // 的行尾风格，都没有则 LF。
+    std::string defaultEol = "\n";
+    for (const Line &l : lines) {
+      if (!l.term.empty()) {
+        defaultEol = l.term;
+        break;
+      }
+    }
 
-    // 拷贝出本组 edits 并按位置降序排序（位置大者先应用，行号不受
-    // 先前插入影响）。同位置时保持引擎产出顺序的逆序，保证重复插入
-    // 时后产出的在前面（与逐条 applyEdit 的最终布局一致）。
     std::vector<const TextEdit *> es = groups[path];
+    // 重叠检测：区间 edit 必须互不重叠（纯插入 start==end 不算重叠，同一位置
+    // 多条纯插入合法）。重叠的 edit 降序应用会让位置错位、静默丢代码——直接
+    // 报错，不写坏文件。
+    {
+      std::vector<const TextEdit *> asc = es;
+      std::stable_sort(asc.begin(), asc.end(),
+                       [](const TextEdit *a, const TextEdit *b) {
+                         return posLess(a->start, b->start);
+                       });
+      for (size_t i = 1; i < asc.size(); ++i) {
+        if (posLess(asc[i]->start, asc[i - 1]->end)) {
+          r.error = "overlapping edits: " + path + ":" +
+                    std::to_string(asc[i]->start.line);
+          return r;
+        }
+      }
+    }
+    // 按位置降序排序（位置大者先应用，行号不受先前插入影响）。同位置时保持
+    // 引擎产出顺序的逆序，保证重复插入时后产出的在前面（与逐条 applyEdit 的
+    // 最终布局一致）。
     std::stable_sort(es.begin(), es.end(),
                      [](const TextEdit *a, const TextEdit *b) {
                        if (a->start.line != b->start.line)
@@ -144,12 +169,12 @@ WriteResult applyEditsToFiles(const std::string &file,
         }
         return c;
       };
-      const size_t scol = clampCol(lines[si], e->start.col);
-      const size_t ecol = clampCol(lines[ei], e->end.col);
-      const std::string left = lines[si].substr(0, scol - 1);
-      const std::string right = lines[ei].substr(ecol - 1);
+      const size_t scol = clampCol(lines[si].content, e->start.col);
+      const size_t ecol = clampCol(lines[ei].content, e->end.col);
+      const std::string left = lines[si].content.substr(0, scol - 1);
+      const std::string right = lines[ei].content.substr(ecol - 1);
       // 注入文本中的 \n 必须真正换行（等价于多条独立插入）：text 按 \n
-      // 拆成多行，行尾风格跟随目标文件。区间删除（--strip）text 为空。
+      // 拆成多行，行尾风格跟随目标行。区间删除（--strip）text 为空。
       const std::string &raw = e->text;
       std::vector<std::string> mid;
       {
@@ -166,15 +191,19 @@ WriteResult applyEditsToFiles(const std::string &file,
         }
         mid.push_back(cur);  // 末段（不带换行）
       }
-      // 行数组内替换：[si..ei] → left+mid[0], mid[1..n-2], mid[n-1]+right
-      std::vector<std::string> replacement;
+      // 行数组内替换：[si..ei] → left+mid[0], mid[1..n-2], mid[n-1]+right。
+      // 行尾符：区间终点所在行（right 所属行）保留它自己的行尾符；text 拆出的
+      // 新行用起点行的行尾风格（起点行是末行时用 defaultEol）。
+      const std::string eol =
+          lines[si].term.empty() ? defaultEol : lines[si].term;
+      std::vector<Line> replacement;
       if (mid.size() == 1) {
-        replacement.push_back(left + mid.front() + right);
+        replacement.push_back({left + mid.front() + right, lines[ei].term});
       } else {
-        replacement.push_back(left + mid.front());
+        replacement.push_back({left + mid.front(), eol});
         for (size_t i = 1; i + 1 < mid.size(); ++i)
-          replacement.push_back(mid[i]);
-        replacement.push_back(mid.back() + right);
+          replacement.push_back({mid[i], eol});
+        replacement.push_back({mid.back() + right, lines[ei].term});
       }
       lines.erase(lines.begin() + static_cast<long>(si),
                   lines.begin() + static_cast<long>(ei) + 1);
@@ -182,7 +211,11 @@ WriteResult applyEditsToFiles(const std::string &file,
                    replacement.end());
     }
 
-    std::string out = bom + joinLines(lines, crlf);
+    std::string out = bom;
+    for (const Line &l : lines) {
+      out += l.content;
+      out += l.term;
+    }
     if (!writeFileBytes(path, out, &ioErr)) {
       r.error = ioErr;
       return r;

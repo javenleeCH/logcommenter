@@ -16,6 +16,7 @@
 #include "../logengine/text_edit.h"
 
 #include <cctype>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -28,6 +29,9 @@
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/OperationKinds.h"
+#include "clang/AST/Stmt.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/SourceManager.h"
@@ -108,6 +112,80 @@ std::string cStringLiteralBody(const std::string &s) {
   return out;
 }
 
+// 表达式是否可安全重复求值（无副作用）：字面量、变量/枚举常量引用、成员访问、
+// 内建下标、内建一元/二元运算（不含赋值与自增自减）。调用、new/delete、重载
+// 运算符、语句表达式等一律视为不纯——观测行会在语句后重新求值，不纯的表达式
+// 会改变程序语义。
+bool isPureExpr(const Stmt *S) {
+  const auto *E = dyn_cast_or_null<Expr>(S);
+  if (!E) return false;
+  E = E->IgnoreParenImpCasts();
+  if (isa<IntegerLiteral>(E) || isa<FloatingLiteral>(E) ||
+      isa<CharacterLiteral>(E) || isa<StringLiteral>(E) ||
+      isa<CXXBoolLiteralExpr>(E) || isa<CXXNullPtrLiteralExpr>(E) ||
+      isa<CXXThisExpr>(E))
+    return true;
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+    const ValueDecl *D = DRE->getDecl();
+    return isa<VarDecl>(D) || isa<EnumConstantDecl>(D) || isa<FieldDecl>(D) ||
+           isa<FunctionDecl>(D);
+  }
+  if (const auto *ME = dyn_cast<MemberExpr>(E))
+    return isPureExpr(ME->getBase());
+  if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
+    return isPureExpr(ASE->getBase()) && isPureExpr(ASE->getIdx());
+  if (const auto *UO = dyn_cast<UnaryOperator>(E))
+    return !UO->isIncrementDecrementOp() && isPureExpr(UO->getSubExpr());
+  if (const auto *BO = dyn_cast<BinaryOperator>(E))
+    return !BO->isAssignmentOp() && isPureExpr(BO->getLHS()) &&
+           isPureExpr(BO->getRHS());
+  return false;
+}
+
+// 观测目标必须是纯左值：数据成员访问（obj.f / p->f / this->f）、内建下标
+// （arr[i]）、解引用（*p）。成员函数、枚举等不是观测目标。
+bool isPureLValueTarget(const Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+    const auto *D = ME->getMemberDecl();
+    if (!isa<FieldDecl>(D) && !isa<VarDecl>(D)) return false;
+    return isPureExpr(ME->getBase());
+  }
+  if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
+    return isPureExpr(ASE->getBase()) && isPureExpr(ASE->getIdx());
+  if (const auto *UO = dyn_cast<UnaryOperator>(E))
+    return UO->getOpcode() == UO_Deref && isPureExpr(UO->getSubExpr());
+  return false;
+}
+
+// 表达式所在的最内层"简单语句"：表达式语句（clang 里就是 Expr 本身，父为
+// CompoundStmt）、DeclStmt（初始化器）、ReturnStmt。上溯途中先遇到其他语句
+// （控制语句 / lambda 外的复合语句等）则返回 null——那种上下文里"语句后重新
+// 求值"要么语义不对（循环头、条件），要么作用域已变（无花括号的分支体）。
+const Stmt *innermostSimpleStmt(ASTContext &Ctx, const Expr *E) {
+  const Expr *top = E;
+  DynTypedNode cur = DynTypedNode::create(*E);
+  for (int depth = 0; depth < 64; ++depth) {
+    auto P = Ctx.getParents(cur);
+    if (P.empty()) return nullptr;
+    const DynTypedNode &p = P[0];
+    const auto *S = p.get<Stmt>();
+    if (!S) {
+      cur = p;  // Decl（如 VarDecl 的初始化器）：继续上溯到 DeclStmt
+      continue;
+    }
+    if (const auto *PE = dyn_cast<Expr>(S)) {
+      top = PE;
+      cur = p;
+      continue;
+    }
+    if (isa<CompoundStmt>(S)) return top;  // 表达式语句：top 本身就是语句
+    if (isa<DeclStmt>(S) || isa<ReturnStmt>(S)) return S;
+    return nullptr;
+  }
+  return nullptr;
+}
+
 // 从某条语句向上找最近的 enclosing FunctionDecl（全局变量观测点定位）。
 const FunctionDecl *enclosingFunction(ASTContext &Ctx, const Stmt *s) {
   llvm::SmallVector<const Stmt *, 16> stack;
@@ -146,6 +224,10 @@ struct Collector {
   // 观测表达式用到 std::ostringstream（容器内容打印）：主文件缺 <sstream>
   // 时在 EndSourceFileAction 补一条 include edit。
   bool needsSstream = false;
+  // 位置模式：是否有位置命中了可观测的 AST 目标（变量 / 表达式）。命中即不走
+  // 整行兜底——包括随后因去重或"已观测"而跳过的情况，否则对已注入的文件重复
+  // 调用会多出一行 "[obs] line N"，破坏幂等。
+  bool posHit = false;
 };
 
 class Observer : public MatchFinder::MatchCallback {
@@ -161,8 +243,18 @@ class Observer : public MatchFinder::MatchCallback {
     if (args_.action == Action::kComment) {
       handleComment(res);
     } else if (args_.action == Action::kInject) {
+      if (const auto *E = res.Nodes.getNodeAs<Expr>("target_expr")) {
+        handleExpr(res, E);
+        return;
+      }
       handleInject(res);
     }
+  }
+
+  // 匹配结束后统一产出表达式级观测（此时 TU 内 operator<< 声明已收集完整）。
+  void flush(ASTContext &Ctx) {
+    for (auto &kv : exprCands_) emitExpr(Ctx, kv.second.node);
+    exprCands_.clear();
   }
 
  private:
@@ -176,6 +268,15 @@ class Observer : public MatchFinder::MatchCallback {
   std::set<unsigned>
       commentedLines_;  // 已注释行号（同一行多条日志只插一份 "// "）
   std::vector<const FunctionDecl *> shiftOps_;  // TU 内可见的 operator<< 声明
+  // 表达式级观测（position 模式）的候选：每个位置保留范围最小（最内层）的一个；
+  // 匹配结束后统一产出（flush），此时 TU 内 operator<< 声明已收集完整。
+  struct ExprCand {
+    const Expr *node = nullptr;
+    unsigned len = 0;
+  };
+  std::map<std::pair<int, int>, ExprCand> exprCands_;
+  std::set<std::pair<unsigned, std::string>>
+      exprEmitted_;  // (插入点, marker)：同一表达式只插一次
 
   bool isTarget(const StringLiteral *Str) const {
     return Str->getString().find(args_.marker) != StringRef::npos;
@@ -350,13 +451,17 @@ class Observer : public MatchFinder::MatchCallback {
             SM.getFileLoc(Ref ? Ref->getBeginLoc() : VD->getLocation())) !=
         SM.getMainFileID())
       return;
-    // 位置模式：光标必须落在命中的节点（声明或引用）自身范围内；多位置
-    // （MCP positions[]）任一命中即可。顺序要求：先位置过滤再 seen_ 去重——
-    // varDecl 与 declRefExpr 两个 matcher 对同一变量各回调一次，若先去重，
-    // "位置在引用处"的命中会被未过位置的声明命中提前占用 seen_ 而整体落空。
+    // 位置模式：光标必须落在命中的节点（声明或引用）**名字 token** 上；多位置
+    // （MCP positions[]）任一命中即可。声明取名字 token 而非整个 VarDecl 范围
+    // （后者含初始化器：光标落在 `int s = o.arr[i] + 1;` 的初始化器里时，观测的
+    // 应该是初始化器里的表达式，而不是被声明的 s——见表达式级观测）。
+    // 顺序要求：先位置过滤再 seen_ 去重——varDecl 与 declRefExpr 两个 matcher
+    // 对同一变量各回调一次，若先去重，"位置在引用处"的命中会被未过位置的声明
+    // 命中提前占用 seen_ 而整体落空。
     if (!args_.positions.empty() &&
-        !anyPositionInRange(res,
-                            Ref ? Ref->getSourceRange() : VD->getSourceRange()))
+        !anyPositionInRange(
+            res, Ref ? Ref->getSourceRange()
+                     : SourceRange(VD->getLocation(), VD->getLocation())))
       return;
     // 多变量模式（MCP vars[]）：matcher 匹配全部声明，这里按名字集合过滤。
     if (args_.positions.empty() && !args_.vars.empty()) {
@@ -378,6 +483,7 @@ class Observer : public MatchFinder::MatchCallback {
     const bool isParam = isa<ParmVarDecl>(VD);
     const bool isLocal = !isParam && VD->getParentFunctionOrMethod() != nullptr;
     if (!isParam && !isLocal && (args_.positions.empty() || !Ref)) return;
+    if (!args_.positions.empty()) col_->posHit = true;
     if (!seen_.insert(VD->getCanonicalDecl()).second) return;
 
     std::string type = VD->getType().getAsString();
@@ -527,6 +633,135 @@ class Observer : public MatchFinder::MatchCallback {
     return textHasMarker(data, marker);
   }
 
+  // ---- 表达式级观测（position 模式）：成员访问 / 内建下标 / 解引用 ----
+  // 光标落在 obj.field、arr[i]、*p 这类**纯左值**表达式上时，在它所在的最内层
+  // 简单语句之后插入观测行，打印表达式源码文本。约束：
+  //   - 只接受可安全重复求值的表达式（无调用/赋值/自增自减/new/重载运算符），
+  //     否则观测行会改变程序语义；
+  //   - 位置落在变量 token 上时让位给变量路径（已有语义：解析到声明处）；
+  //   - 同一位置多个候选取最内层（范围最小者）；跨位置按 (line,col) 排序产出；
+  //   - 不做 friend 注入；不可流式时地址兜底，位域取不了地址则放弃。
+
+  // 位置是否落在表达式内的某个变量 token（DeclRefExpr → VarDecl）上。
+  bool positionOnVarToken(const MatchFinder::MatchResult &res, const Expr *E,
+                          int line, int col) const {
+    llvm::SmallVector<const Stmt *, 32> stack;
+    stack.push_back(E);
+    while (!stack.empty()) {
+      const Stmt *cur = stack.pop_back_val();
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(cur)) {
+        if (isa<VarDecl>(DRE->getDecl()) &&
+            locInRange(res, DRE->getSourceRange(), line, col))
+          return true;
+      }
+      for (const Stmt *ch : cur->children())
+        if (ch) stack.push_back(ch);
+    }
+    return false;
+  }
+
+  // 候选收集：按位置过滤 + 取最内层；真正产出在 flush（emitExpr）。
+  void handleExpr(const MatchFinder::MatchResult &res, const Expr *E) {
+    if (args_.positions.empty()) return;  // 仅位置模式
+    SourceManager &SM = res.Context->getSourceManager();
+    SourceLocation b = SM.getSpellingLoc(E->getBeginLoc());
+    SourceLocation e = SM.getSpellingLoc(E->getEndLoc());
+    if (b.isInvalid() || e.isInvalid()) return;
+    if (b.isMacroID() || e.isMacroID()) return;  // 宏展开内不处理
+    if (SM.getFileID(b) != SM.getMainFileID() ||
+        SM.getFileID(e) != SM.getMainFileID())
+      return;
+    if (!isPureLValueTarget(E)) return;
+    if (E->getType()->isDependentType()) return;  // 模板里类型未知，放弃
+    for (const auto &lc : args_.positions) {
+      if (!locInRange(res, E->getSourceRange(), lc.first, lc.second)) continue;
+      if (positionOnVarToken(res, E, lc.first, lc.second)) continue;
+      unsigned len = SM.getFileOffset(e) - SM.getFileOffset(b);
+      auto it = exprCands_.find(lc);
+      if (it == exprCands_.end() || len < it->second.len)
+        exprCands_[lc] = ExprCand{E, len};
+      col_->posHit = true;
+    }
+  }
+
+  // 产出单个表达式候选的观测行。
+  void emitExpr(ASTContext &Ctx, const Expr *E) {
+    SourceManager &SM = Ctx.getSourceManager();
+    const LangOptions &LO = Ctx.getLangOpts();
+    bool invalid = false;
+    StringRef txt = Lexer::getSourceText(
+        CharSourceRange::getTokenRange(E->getSourceRange()), SM, LO, &invalid);
+    if (invalid || txt.empty()) return;
+    // 跨行表达式不观测：strip 是按行约定，跨行观测语句删不干净
+    if (txt.find('\n') != StringRef::npos || txt.find('\r') != StringRef::npos)
+      return;
+    const std::string expr = txt.str();
+    const Stmt *inner = innermostSimpleStmt(Ctx, E);
+    if (!inner) return;
+    auto sp = Ctx.getParents(*inner);
+    const Stmt *parent = sp.empty() ? nullptr : sp[0].get<Stmt>();
+    if (!parent || !isa<CompoundStmt>(parent)) return;
+    // 插入点 = 语句结尾的 ';' 之后。各类节点的结束位置口径不一：DeclStmt 的
+    // end 就是 ';'；表达式语句（Expr）与 ReturnStmt 的 end 是表达式末 token，
+    // 不含 ';'——直接用会把观测行插到 ';' 之前，strip 删行后原语句丢分号
+    // （字节级还原与编译都破坏）。统一：末 token 是 ';' 就用它，否则跳到下一个
+    // token 并要求它是 ';'。
+    const SourceLocation endLoc = inner->getSourceRange().getEnd();
+    Token endTok;
+    SourceLocation at;
+    // 注意：Lexer::getRawToken 返回 true 表示**失败**（"true if there was a
+    // failure"），成功是 false。
+    if (!Lexer::getRawToken(endLoc, endTok, SM, LO,
+                            /*IgnoreWhiteSpace=*/true) &&
+        endTok.getKind() == tok::semi) {
+      at = Lexer::getLocForEndOfToken(endLoc, 0, SM, LO);
+    } else {
+      auto nx = Lexer::findNextToken(endLoc, SM, LO);
+      if (!nx || nx->getKind() != tok::semi) return;
+      at = Lexer::getLocForEndOfToken(nx->getLocation(), 0, SM, LO);
+    }
+    at = skipTrailingCommentAndSpace(SM, at);
+    if (at.isInvalid()) return;
+    const QualType qt = E->getType();
+    const std::string type = qt.getAsString();
+    AstFormat fmt = formatForQualType(Ctx, qt, expr);
+    if (!fmt.streamable && isStreamableViaOperator(Ctx, qt)) {
+      fmt.streamable = true;
+      fmt.expr = expr;
+      fmt.needsSstream = false;
+    }
+    if (!fmt.streamable) {
+      // 位域取不了地址（&obj.bits 非法）→ 放弃该目标
+      const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());
+      const auto *FD = ME ? dyn_cast<FieldDecl>(ME->getMemberDecl()) : nullptr;
+      if (FD && FD->isBitField()) return;
+    }
+    // 标签里的表达式文本要按字符串字面量转义（obj["k"] 这类含引号）
+    const std::string label = cStringLiteralBody(expr);
+    std::string line, marker;
+    if (!args_.tmpl.empty()) {
+      const std::string e =
+          fmt.streamable ? fmt.expr : "(const void*)&(" + expr + ")";
+      line = renderObsTemplate(args_.tmpl, expr, e, type, &marker);
+      if (marker.empty()) marker = line;
+    } else if (fmt.streamable) {
+      line = "std::cout << \"[obs] " + label + "=\" << " + fmt.expr +
+             " << std::endl;";
+      marker = "\"[obs] " + label + "=\"";
+    } else {
+      line = "std::cout << \"[obs] " + label + " (ptr)=\" << (const void*)&(" +
+             expr + ") << \" type=" + cStringLiteralBody(type) +
+             "\" << std::endl;";
+      marker = "\"[obs] " + label + " (ptr)=\"";
+    }
+    const char *data = SM.getCharacterData(at, &invalid);
+    if (!invalid && data && textHasMarker(data, marker)) return;  // 幂等
+    if (!exprEmitted_.insert({at.getRawEncoding(), marker}).second) return;
+    const std::string indent = lineIndentAt(SM, at);
+    col_->inserts.push_back({at, "\n" + indent + line});
+    if (fmt.needsSstream) col_->needsSstream = true;
+  }
+
   // 位置过滤：多位置任一落在范围上（含边界）即命中。
   bool anyPositionInRange(const MatchFinder::MatchResult &res,
                           SourceRange R) const {
@@ -593,6 +828,12 @@ void setupMatchers(MatchFinder &mf, Observer &obs, const CliArgs &args) {
       // 又匹配为空。位置过滤才是"选区映射到 AST 节点"的正确语义。
       mf.addMatcher(declRefExpr().bind("target_ref"), &obs);
       mf.addMatcher(varDecl().bind("target_var"), &obs);
+      // 表达式级观测：成员访问 / 内建下标 / 解引用（回调里按位置、纯性、
+      // 最内层过滤；产出在 flush）。
+      mf.addMatcher(memberExpr().bind("target_expr"), &obs);
+      mf.addMatcher(arraySubscriptExpr().bind("target_expr"), &obs);
+      mf.addMatcher(unaryOperator(hasOperatorName("*")).bind("target_expr"),
+                    &obs);
     } else if (args.vars.size() == 1) {
       // 无位置（纯 --var）：只匹配同名声明
       mf.addMatcher(varDecl(hasName(args.vars[0])).bind("target_var"), &obs);
@@ -608,7 +849,10 @@ class EngineConsumer : public ASTConsumer {
       : observer_(args, c), mf_(mf) {
     setupMatchers(*mf_, observer_, args);
   }
-  void HandleTranslationUnit(ASTContext &Ctx) override { mf_->matchAST(Ctx); }
+  void HandleTranslationUnit(ASTContext &Ctx) override {
+    mf_->matchAST(Ctx);
+    observer_.flush(Ctx);
+  }
 
  private:
   Observer observer_;
@@ -782,7 +1026,7 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
   // 同行去重。这里不再要求 var 为空——插件选中整行时会把整行文本当
   // --var 传过来，按名字匹配必然为空；位置才是语义依据，整行应走兜底
   // 而不是报 "no matching target found"。
-  if (edits->empty() && args.action == Action::kInject &&
+  if (edits->empty() && !col.posHit && args.action == Action::kInject &&
       !args.positions.empty()) {
     std::set<unsigned> doneLines;
     for (const auto &lc : args.positions) {
@@ -917,6 +1161,7 @@ void matchAndFinalize(ASTContext &Ctx, SourceManager &SM, const CliArgs &args,
   MatchFinder mf;
   setupMatchers(mf, obs, args);
   mf.matchAST(Ctx);
+  obs.flush(Ctx);
   finalizeEdits(SM, args, col, edits, err);
 }
 
