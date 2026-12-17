@@ -1,6 +1,6 @@
 #pragma once
 // --write：把 TextEdit 协议直接落到磁盘（CLI 侧写文件能力）。
-// 语义与协议层（text_edit.h / vscode/src/protocol.ts）完全一致：
+// 语义与协议层（text_edit.h）完全一致：
 //   - 纯插入 start==end：text 插到 (line,col) 之前；
 //   - 区间替换 start<end：[start,end) 换成 text（--strip 整行删除 text 为空）；
 //   - col 是 1-based UTF-8 字节列，col = 行字节长+1 表示行尾；

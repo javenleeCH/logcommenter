@@ -1,7 +1,7 @@
 # logcommenter
 中文 | [English](README.en.md)
 
-基于 **Clang / LibTooling** 的 C++ 源码日志工具：既能**一键注释**带标记（`pengtest`）的日志语句，也能对**选中变量注入类型感知的观测日志**。CLI 输出 **1-based JSON TextEdit**，天然对接 VSCode 插件做源码改写。
+基于 **Clang / LibTooling** 的 C++ 源码日志工具：既能**一键注释**带标记（`pengtest`）的日志语句，也能对**选中变量注入类型感知的观测日志**。CLI 输出 **1-based JSON TextEdit**，可被编辑器 / 脚本直接应用（`applyEdit`），也可 `--write` 落盘。
 
 ![CI](https://github.com/javenleeCH/logcommenter/workflows/CI/badge.svg)
 [![Release](https://img.shields.io/github/v/release/javenleeCH/logcommenter)](https://github.com/javenleeCH/logcommenter/releases)
@@ -14,7 +14,7 @@
 2. **`--inject`**：对选中变量注入一行观测日志，自动生成类型感知的打印表达式；`--template` 可自定义日志形式（spdlog/printf/cerr 等，`{var}/{expr}/{type}` 占位符）。
 3. **`--strip`**：按 `"[obs]` 标记约定**整行移除**注入的观测日志（含被注释掉的观测行），纯文本、无需 compile_commands，支持目录批量——与 `--inject` 构成"加观测 → 撤观测"闭环，strip 后字节级还原。观测行带走的同行代码（注入点落在同行后续语句之前）会被**连接删除**拼回原行，行尾注释/空白留在原声明行——闭环对真实代码形态（行尾注释、同行多语句）同样成立。
 
-关键设计：**CLI 默认只做纯分析、输出 JSON TextEdit，不回写文件**。要不要落地由调用方（VSCode 插件薄壳 / 脚本）用 `applyEdit` 决定——分析工具与编辑器解耦。显式传 `--write` 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与 applyEdit 一致。
+关键设计：**CLI 默认只做纯分析、输出 JSON TextEdit，不回写文件**。要不要落地由调用方（编辑器 / 脚本）用 `applyEdit` 决定——分析工具与编辑器解耦。显式传 `--write` 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与 applyEdit 一致。
 
 ## 最新 CLI
 
@@ -71,7 +71,7 @@ TextEdit 语义：`start == end` 为纯插入，文本插到 `(line,col)` 字符
 - **基本类型**（`int/float/double/bool/char*/std::string/指针` 等）：直接 `<<` 打印值。类型判定走 AST（`QualType`），不是字符串猜测：函数指针打印目标地址而非 bool、`char16_t` 按码元打印、scoped enum 按底层类型 cast。
 - **STL 容器**（`vector/deque/list/set/map/unordered_*` 等）：生成内容打印表达式（range-for 拼接 `[a, b, c]`，map 打印 `key: value`），嵌套容器展开两层；首次注入自动补 `#include <sstream>`。
 - **对象 / 复杂类型**（不可直接 `<<`）：优先做**成员级展开**——生成 IIFE 逐个打印 public 数据成员（`{a: 1, b: [2, 3]}`；容器成员展开为内容打印，数组打首元素地址，位域直接读），不改头文件、不注入 friend；无 public 成员或成员超过 16 个时兜底打印地址 `(const void*)&var` + 类型名，保证有观测输出。显式传 `--friend` 时仍在类内注入 friend 声明并打印全部成员（含私有）。
-- **`--position` 命中声明处或引用处**：光标落在变量名 token 上即可，不必输入名字——VSCode 右键"加观测日志"的核心场景。
+- **`--position` 命中声明处或引用处**：光标落在变量名 token 上即可，不必输入名字——编辑器右键"加观测日志"的核心场景。
 - **表达式级观测**（`--position` 落在 `obj.field` / `p->field` / `arr[i]` / `*p` 上）：在表达式所在的最内层简单语句之后插入观测行，打印表达式源码文本（类型感知与上面一致，容器成员同样生成内容打印）。只观测可安全重复求值的纯左值（无调用、赋值、自增自减、重载运算符）；位置落在变量 token 上仍走变量路径（解析到声明处）；同一位置多个候选取最内层；不做 friend 注入，不可流式时地址兜底。
 - **插入位置与幂等**：观测语句插在声明语句（含 `;`）之后并做行尾收敛——行尾注释/空白留在原声明行（`--strip` 字节级还原）；`for/if/switch` 头部声明的观测插到循环/分支体开头；同一变量重复注入自动跳过，不叠加。
 - **范围**：支持函数局部变量（声明后插入）与函数形参（函数体开头插入）；全局变量/类静态成员仅在 `--position` 命中引用处时支持（插到引用所在函数体开头），纯 `--var` 无法定位全局观测点；对象不可 `<<` 且为用户可改的非模板类时，`--friend` 在类内注入 friend 声明、非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`，不可流式位域跳过）。
@@ -147,11 +147,7 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
   重模板 TU 上收益随 parse 耗时线性放大（8s 级 TU 命中后只剩 matcher 的毫秒级）。
 - **CLI 形态不变**：不传 `--mcp` 仍是短生命周期进程（起→解析→返回→退出），
   服务模式是调用方显式 opt-in；ASTUnit 构建失败自动回退与 CLI 完全一致的
-  ClangTool 路径。回归：`tools/e2e_mcp.py`（CI ast job 双平台）。
-- **VSCode 插件已接入**（`logcommenter.useMcp` 默认开）：插件后台保持一个
-  `--mcp` 服务进程，右键注入/注释/移除直接走 tools/call，重复观测同一文件
-  命中 AST 缓存；旧版 CLI 不支持 `--mcp`、进程崩溃或超时时自动回退短生命周期
-  CLI（行为与旧版完全一致），deactivate 时杀掉子进程。
+  ClangTool 路径。回归：`tools/e2e_mcp.py`（CI ast job 三平台）。
 
 接入示例（MCP 客户端配置）：
 
@@ -245,17 +241,16 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 发布流程见 `.github/workflows/release.yml`：**Linux x64 / Windows x64 / macOS arm64** 下载预编译 LLVM（release）静态工具链、构建 logcommenter，产出带平台前缀的 zip 并附加到 release tag。`--inject --position` 等最新能力以 release 二进制为准。
 
-> macOS（arm64）由 `toolchain.yml` 的 `platform=macos` 预编译工具链 asset 支撑（`llvm-clang-macos-arm64-<ver>.zip`），`ast` job 与 release 均已覆盖；Intel Mac 需另建 x86_64 工具链。插件的自动下载目前只认 Windows/Linux 资产名，macOS 上请手动配置 `logcommenter.cliPath`。
+> macOS（arm64）由 `toolchain.yml` 的 `platform=macos` 预编译工具链 asset 支撑（`llvm-clang-macos-arm64-<ver>.zip`），`ast` job 与 release 均已覆盖；Intel Mac 需另建 x86_64 工具链。
 
 ### 分发渠道
 
-- **VSCode 插件自动下载 CLI**：`logcommenter.cliPath` 留空时，插件优先用已自动下载的 CLI（globalStorage），其次 PATH；都没有则首次运行自动从 release latest 下载对应平台 zip 并解压（Windows 用 PowerShell Expand-Archive，Linux 用 unzip），无需手动装 CLI。
-- **Marketplace**：`.github/workflows/publish-vsmp.yml`（v* tag 触发，版本以 tag 为准）。需一次性准备 publisher 账号 + Azure DevOps PAT（Marketplace → Manage scope）并配置仓库 secret `VSCE_PAT`；未配置时跳过发布并 notice，不阻断其余发布链。
+- **GitHub Releases**：Linux x64 / Windows x64 / macOS arm64 的 zip 资产（含 CLI 与 clang 资源头），解压后直接运行 `logcommenter`。
 - **scoop**（Windows）：manifest 见 `contrib/scoop/logcommenter.json`（含 autoupdate，随 release 自动跟进）。安装：`scoop install https://raw.githubusercontent.com/javenleeCH/logcommenter/main/contrib/scoop/logcommenter.json`。
-- **GitHub Packages / VSIX**：`publish-npm.yml` 照旧（npm 包 + VSIX 附加到 release）。
+
+> VSCode 插件与 MCP registry 上架文件已于 2026-12-17 移除，当前只维护 CLI 与 `--mcp` 服务模式。
 
 ## 演进方向
 
-- **VSCode 插件**：已实现并发布（`vscode/`）：右键"加观测日志"/"注释标记日志"/"移除观测日志"（文件/目录）→ 引擎调用 → `applyEdit`；**MCP 常驻优先**（`logcommenter.useMcp` 默认开，AST 缓存加速重复观测，旧版 CLI/失败自动回退短生命周期 CLI）；`logcommenter.template` 配置自定义观测模板；CLI 缺失时自动从 release 下载。
 - **私有成员观测**：`--friend` 已实现：类内注入 `friend operator<<` 声明，非 inline 定义追加到当前主文件末尾，逐个打印私有成员（可流式成员直接取值，其余打印 `类型@地址`）。局限：定义只写在当前主文件，其他 TU 只见到类内声明；跨 TU 使用该 `operator<<` 需把当前 TU 一起链接，否则缺定义。
 - **容器/成员级语义观测**：已实现 STL 容器内容打印与自定义类型的成员级展开（AST 类型分类，`src/clang/type_format.*`；展开只取 public 成员，私有成员需 `--friend`）；friend 注入的成员打印同样走 AST 分类。剩余方向：容器元素的 `operator<<` 实查（当前元素只做 AST 分类）、成员展开的递归（嵌套自定义类型当前打地址）。

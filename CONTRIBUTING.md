@@ -28,7 +28,6 @@ build.bat
 | 落盘校验 | `python3 tools/e2e_apply_check.py <exe> src/sample.cpp <build_dir>/compile_commands.json` |
 | B 组系统测试 | `python3 tools/e2e_bgroup.py <exe>` |
 | MCP 模式 | `python3 tools/e2e_mcp.py <exe> src/sample.cpp <build_dir>/compile_commands.json` |
-| 插件单测 | `cd vscode && npm install && npm test` |
 
 改了插入逻辑、strip、file_apply 任何一处，`e2e_apply_check` 与 B 组必须绿——
 "应用 edit 后源码仍可解析 + 字节级还原 + 幂等"是产品的核心承诺。

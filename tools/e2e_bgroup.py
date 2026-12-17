@@ -90,7 +90,7 @@ def run_quiet(exe, args, **kw):
 
 def apply_edits(path, edits):
     """按 (line,col) 从后往前应用 TextEdit（同文件多 edit 时行号不偏移）。
-    newline="" 读写、插入文本按目标行行尾换行：与引擎 --write / 插件 applyEdit
+    newline="" 读写、插入文本按目标行行尾换行：与引擎 --write / 调用方 applyEdit
     的 CRLF 保持语义一致。默认文本模式会把 CRLF 归一成 LF，Windows runner 的
     checkout（core.autocrlf）把跟踪的 fixture 检出成 CRLF 时，O 场景的字节级
     还原比对必失败（strip 还原出 LF，与 CRLF 原件不等）。"""
@@ -243,7 +243,7 @@ def main():
                       "--compile-commands", cc_noise])
     if isinstance(d_pos, list) or len(d_pos["edits"]) != 1:
         fail("noise: --position should yield exactly 1 edit: %s" % json.dumps(d_pos))
-    # 插件同时传 --var + --position：位置必须优先于名字（否则同名声明会被
+    # 调用方可能同时传 --var + --position：位置必须优先于名字（否则同名声明会被
     # 全文件注入；头文件里的 imageCount 行号与主文件撞号）。
     d_pos_var = run(exe, ["--inject", "--file", noise_src, "--var",
                           "imageCount", "--position", "11:14",
@@ -251,7 +251,7 @@ def main():
     if isinstance(d_pos_var, list) or len(d_pos_var["edits"]) != 1:
         fail("position must win over --var: %s" % json.dumps(d_pos_var))
 
-    # 整行选区（插件会把整行文本当 --var 传）：匹配为空时走整行兜底而非报错。
+    # 整行选区（调用方可能把整行文本当 --var 传）：匹配为空时走整行兜底而非报错。
     d_line = run(exe, ["--inject", "--file", src, "--var", "  Gadget g;",
                        "--position", "11:1", "--compile-commands", cc_path])
     if isinstance(d_line, list) or "[obs] line 11" not in json.dumps(d_line):

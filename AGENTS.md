@@ -39,31 +39,17 @@
   `--inject --position`（位置由 `tools/e2e_locate.py <file> <ident> decl|ref` 按 token
   定位，不写死行号），compile-commands 用 `build/unix-default/compile_commands.json`。
 - 只改 `logengine`（纯逻辑）时用 `-DLOGCOMMENTER_BUILD_AST=OFF` 可跳过 LLVM。
-- VSCode 插件薄壳（`vscode/`，TypeScript）：`cd vscode && npm install && npm test`
-  （tsc → `dist/`，`node --test dist/test/*.test.js`；CI `plugin` job）。
-  **glob 不可换成目录参数**：Node≥21 的 `node --test <目录>` 不再扫描目录
-  （MODULE_NOT_FOUND）；CI Node 20 由 sh 展开 glob，Windows Node≥21 原生支持。
-  `src/extension.ts` 只做选区→引擎→applyEdit；`src/protocol.ts` 是协议层（字节列↔UTF-16
-  换算 + JSON 归一），`src/mcp.ts` 是 MCP stdio 客户端（行分帧/id 路由/超时/死亡处理，
-  纯逻辑可单测），均不依赖 vscode，改协议/换算必跑单测。
-  **插件 MCP 优先**（`logcommenter.useMcp` 默认 true）：命令统一走 runOperation，
-  CLI args 经 cliArgsToToolCall 换算 tools/call；回退策略——旧版 CLI（握手前早退 +
-  stderr 含 unknown option）本会话永久回退；崩溃/超时/协议错误本次回退 CLI，
-  连续 3 次永久回退；工具级 isError 与 CLI 同因直接提示不重复执行；超时自杀进程
-  下次重建（服务端单线程，超时后状态可能失步）；deactivate 必须 dispose 子进程。
-  集成冒烟（可选）：设 `LOGCOMMENTER_TEST_CLI/_SRC/_CC` 指向真实产物后跑
-  `node --test dist/test/mcp.test.js`（握手/inject/缓存命中/dispose）。
-  CLI 路径解析规则：配置绝对路径
-  直接用；相对路径按 workspace 根解析；留空优先已自动下载的 CLI（globalStorage/cli），
-  其次 PATH（Windows 裸名 `logcommenter.exe`）；ENOENT 时自动从 release latest 下载
-  平台 zip 解压后重试一次（Windows 必须 PowerShell Expand-Archive——release zip 由
-  Compress-Archive 打包、条目反斜杠分隔，unzip/bsdtar 不认）。
+- VSCode 插件已移除（2026-12-17，`vscode/` 目录与 `publish-npm.yml` / `publish-vsmp.yml`
+  两个发布 workflow 均已删除，CI 不再有 `plugin` job）；对外接口只剩 CLI 与 `--mcp`，
+  协议不变量仍是 1-based UTF-8 字节列 / 插入在 `(line,col)` 之前 / CRLF、BOM 保持。
+  插件将来若要回归，重新建 `vscode/` 并复用 `--mcp` 即可，不依赖仓库内其他代码。
 
 ## 产品与技术约束（源自 docs/PRODUCT_TECH_PLAN.md，改动不得违背）
 
-- 分层：VSCode 插件薄壳（选区/右键/applyEdit）→ 短生命周期 CLI（起→解析→返回→退出）
-  → LogEngine。不 fork clangd、不与 clangd 抢内存。**默认不常驻**；`--mcp` 是调用方
-  显式 opt-in 的服务模式（见下），CLI 形态与进程生命周期不变。
+- 分层：调用方（编辑器 / 脚本，经 `applyEdit` 或 `--write` 落地）→ 短生命周期 CLI
+  （起→解析→返回→退出）→ LogEngine。不 fork clangd、不与 clangd 抢内存。
+  **默认不常驻**；`--mcp` 是调用方显式 opt-in 的服务模式（见下），CLI 形态与进程
+  生命周期不变。VSCode 插件薄壳已于 2026-12-17 移除，见"构建与测试"一节。
 - `--mcp`（MCP stdio 服务模式，省 parse+match）：JSON-RPC 2.0 按行分帧，stdout 只承载
   协议消息（日志/计时走 stderr）；三个 tool inject/comment/strip 参数镜像 CLI，返回同一
   TextEdit JSON；resources/list、prompts/list 应答空清单（客户端探测不报 method not
@@ -119,7 +105,7 @@
 - `--template`（自定义观测日志模板）：`{var}/{expr}/{type}` 单趟替换不递归
   （`logengine/format_table::renderObsTemplate`）；不可流式时 {expr} 为地址形式；
   幂等标记 = 首个 {expr} 前的渲染前缀（换模板即换约定，旧行不再匹配属预期）；
-  降级路径同样套模板（{type} 为空）。插件 `logcommenter.template`。回归：N 组。
+  降级路径同样套模板（{type} 为空）。回归：N 组。
 - compile_commands 用偏移索引（`.logc-idx`）seek+read 单条取参，绝不整载 1GB；
   **未显式给 `--compile-commands`（MCP 的 `compile_commands`）时，自 `--file` 所在目录
   逐级向上探测 `compile_commands.json`**（`logengine/discover.h`，纯逻辑有单测；就近
@@ -130,7 +116,7 @@
   预计算绝对归一键（directory 拼接 + absolutePath + normalizeCompare，"a" 字段
   随缓存持久化）**——没有它绝对路径查询落逐条 seek+read directory 的线性兜底，
   skia 实测 ~100ms/查；有它 0.2ms。
-- 日志标记可自定义：CLI `--marker`（默认 pengtest），插件 `logcommenter.marker`；
+- 日志标记可自定义：CLI `--marker`（默认 pengtest）；
   comment 的 AST 匹配与文本降级共用同一标记。
 - `--comment --file <目录>` 递归批量：有条目走 AST、无条目走文本降级；输出跨文件
   数组协议（每个 edit 必须带 file 分组）；跳过隐藏目录与 node_modules；单文件失败
@@ -212,35 +198,14 @@
   e2e_bgroup 断言绑定（如 `--position 11:1`），改 fixture 布局要同步脚本。
 - release 打包从预编译工具链 `.toolchain/lib/clang/*/include` 复制资源头（含 tablegen 产物，完整）。
 
-## VSCode 插件 npm 发布（GitHub Packages，坑）
+## 分发（scoop / release）
 
-- GitHub Packages 只接受 `@owner/` 作用域包名：unscoped `npm publish` 一律 E404。
-  npm 的 `--scope` 只影响 install 的 registry 解析，**不会改发布名**；而 VSCE 不支持
-  scoped name，所以 `publish-npm.yml` 在发布步内临时 `npm pkg set name='@javenleech/logcommenter'`。
-- 插件版本以 release tag 为唯一来源（workflow 内 `npm pkg set version` 同步），
-  `vscode/package.json` 的 version 字段可能滞后，勿拿它判断 release 版本。
-  CLI 侧 MCP `serverInfo.version` 来自 CMake `project(VERSION)`（经 `LOGCOMMENTER_VERSION`
-  注入 `mcp_server.cpp`），发版时与 tag 一起改 CMakeLists.txt 这一处；插件 `clientInfo`
-  用已安装扩展的 `packageJSON.version`，不再写死。
-- npm publish 步骤曾用 `continue-on-error: true` 兜底，E404 失败被掩盖成绿门禁——已移除。
-  发布步排在 VSIX attach 之后：npm 失败只红 job，不影响 VSIX 挂到 release。
-  重跑时 `npm view` 预检已存在版本则跳过（幂等）；token 失效仍会红，不被跳过掩盖。
-- 打包白名单统一用 `package.json` 的 `"files": ["dist"]`（npm 与 vsce 3.x 双端生效）：
-  `dist/` 被 gitignore，npm pack 默认排除它，没有白名单发布的包里就没有 `main` 指向的
-  编译产物；`.npmignore` 也解不掉（npm 会合并 `.npmignore` 与 `.gitignore` 规则）。
-  **vsce 报错拒绝 `.vscodeignore` 与 `"files"` 并存**，故 `.vscodeignore` 已删，勿加回。
-
-## 分发（Marketplace / scoop / 自动下载）
-
-- `publish-vsmp.yml`（v* tag）：Marketplace 发布，版本以 tag 同步；需仓库 secret
-  `VSCE_PAT`（Azure DevOps PAT，Marketplace→Manage scope）+ publisher 账号
-  （package.json publisher=javenleeCH）。缺 secret 跳过并 notice 不红；已存在版本
-  grep "already exists" 幂等跳过。
+- release asset 命名：`logcommenter-{windows,linux}-x86_64.zip` 与 `logcommenter-macos-arm64.zip`
+  （release.yml）；CLI 以 release 二进制为准，发新版需打 tag。
 - scoop manifest：`contrib/scoop/logcommenter.json`（Windows-only，含 checkver/
   autoupdate 随 release 跟进；hash 为对应 tag 资产 SHA256，发新版后由 autoupdate 刷新）。
-- 插件自动下载依赖 release latest 资产名 `logcommenter-{windows,linux}-x86_64.zip`
-  （release.yml）；**新功能要可被自动下载拿到，必须发新 tag**——latest 指向旧 release
-  时插件 strip/template 命令会报 unknown option。
+- MCP registry 上架文件（`server.json` / `docs/MCP_REGISTRY.md`）与 VSCode 插件发布
+  workflow 已于 2026-12-17 移除，不在当前范围内。
 
 ## 调试
 
@@ -297,7 +262,8 @@
      ticker 线程发 `notifications/progress`（立即一条，之后每秒一条）；服务端单线程，
      ticker 只在 dispatchTool 期间写 stdout，join 之后才发结果。回归：e2e_mcp P9。
   6. CLI 重 TU 提示（直接 include ≥ 50 或源文件 ≥ 1 MiB 且未命中 PCH）**只在 stderr
-     是终端时打印**：插件会把成功路径上的 stderr 当降级警告弹给用户。
+     是终端时打印**：调用方（脚本 / 编辑器）可能把成功路径上的 stderr 当降级警告，
+     故非终端不打印。
 - 想单步进入 LLVM/Clang 库内部：`./build.sh debug`（或手动下载 `.toolchain-debug` 并以
   `unix-default-debug` / `windows-msvc-debug` preset 以 Debug 编译）。普通断点只在自己代码里时，release 版即可。
 - debug asset 内附带完整 LLVM 源码树 `.toolchain-debug/llvm-src`（调试符号记录的是编译机
@@ -324,9 +290,9 @@
   读到响应后立刻断言 `stderr_lines` 会漏掉末尾标记（CI 偶发 `no ast-cache-hit` /
   P3 趟数多算）。断言前先 `c.wait_totals(n)`（每次引擎执行恰好一行 `[timing] TOTAL`）。
 - compile_commands 路径匹配：比较必须走 `normalizeCompare`（统一斜杠 + Windows 盘符/路径段
-  小写折叠，Linux 保持大小写敏感）。VSCode `document.uri.fsPath` 返回小写盘符 `d:\...`，
+  小写折叠，Linux 保持大小写敏感）。编辑器 / 脚本传入的路径常是小写盘符 `d:\...`，
   而条目常存大写 `D:/...`；`_fullpath`/GetFullPathName 保留盘符原始大小写、不折叠，只统一
-  斜杠字符串比较仍不等 → 插件报 "file not found in compile_commands"。命令行传相对路径能
+  斜杠字符串比较仍不等 → 报 "file not found in compile_commands"。命令行传相对路径能
   命中只是走了绝对化兜底，不代表匹配层没问题。
 - `--inject --position` 模式同时挂 `varDecl` 与 `declRefExpr` 两个 matcher：命中哪个就按
   哪个自身的源码范围过滤位置，再按 canonical decl 去重。顺序不可反——先去重会让

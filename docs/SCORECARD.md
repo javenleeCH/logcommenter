@@ -8,6 +8,10 @@
 
 ## 当前（2026-12-17 复核重评）
 
+> **2026-12-17 变更**：VSCode 插件与 MCP registry 上架文件已移除（`vscode/`、`publish-npm.yml`、
+> `publish-vsmp.yml`、`server.json`、`docs/MCP_REGISTRY.md`），本次按要求**不做重评**。
+> 下表分数是移除前的 `5a90843` 基线，仅供对照；核心打磨后再更新。
+
 复核基线：`main` = `5a90843`（CI 七个作业全绿：core/ast 各三平台 + plugin）。
 本地复跑：core 101 cases / 2915 checks、引擎 22 cases / 100 checks、插件 48 tests（47 pass / 1 skip）、
 行尾与格式门禁通过。未重跑 E2E 与性能门禁（上次代码改动 `3c487c3` 后已全量通过，此后仅文档改动）。
@@ -45,8 +49,7 @@
 
 ## 下一档（8.5+）需要什么
 
-1. 发一个包含这些能力的 release（如 v0.6.0）：验证 macOS release 行与插件自动下载链路。
+1. 发一个包含这些能力的 release（如 v0.6.0）：验证 macOS release 行与分发链路。
 2. 给 `src/clang` 加覆盖率度量（gcc/gcov 或 macOS/Windows 方案），并补引擎层单测到有意义水位。
-3. 直接单测 `extension.ts` 的命令编排与 `applyEdits`（可用 vscode mock 或抽出纯函数）。
-4. 同步 `PLAN_GAP_ANALYSIS.md` 的现状复核到最新 HEAD；关闭或明确放弃 P5/N2 的降级缺口。
-5. 发布 MCP registry 条目（需要用户账号授权）。
+3. 同步 `PLAN_GAP_ANALYSIS.md` 的现状复核到最新 HEAD；关闭或明确放弃 P5 的降级缺口。
+4. 核心产品打磨：重 TU 冷解析时延（NFR 1–2s）、索引内存峰值（N1）、`--strip` 对 friend 注入的撤销（P9）。
