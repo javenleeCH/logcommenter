@@ -19,7 +19,10 @@ jobs:
           - os: windows-latest
             preset: windows-msvc
             build_dir: build/windows-msvc
-          - os: macos-latest
+          # core 是纯逻辑（无 LLVM 工具链），用 Intel macOS：macOS arm64 runner 容量
+          # 受限，arm64 任务排队超过 15 分钟会被 GitHub 取消（core 多次被 cancel）；
+          # 让 core 不跟 ast（必须 arm64 工具链）争同一个池。macOS arm64 由 ast 覆盖。
+          - os: macos-26-intel
             preset: unix-default
             build_dir: build/unix-default
     runs-on: ${{ matrix.os }}
