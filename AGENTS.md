@@ -209,6 +209,10 @@
   不必把其余平台全量重建；macOS 上没有 `nproc`，用 `sysctl -n hw.ncpu`。
 - Debug 版 asset 体积较大（带 -g 符号 + 源码树，可能 >1GB/平台），只在本地需要步进调试时下载；
   CI/release 一律用 release 版，勿引入 debug 到门禁。
+- **CI 的 macOS 分工**：`core` 用 `macos-26-intel`（纯逻辑、无工具链），`ast` 用
+  `macos-latest`（arm64，macOS 工具链资产是 arm64）。原因：macOS arm64 runner 容量受限，
+  排队超过约 15 分钟会被 GitHub 取消（`core (macos-latest)` 多次被 cancel，ast 也常排
+  10 分钟）；core 换 Intel 后不跟 ast 争 arm64 池，两作业都能立即拿到 runner。
 - ci.yml E2E 冒烟的位置不再写死行号：`tools/e2e_locate.py <file> <ident> decl|ref`
   按 token 定位 `line:col`（e2e_mcp P4 同用）；`tests/e2e/` fixture 的行号仍被
   e2e_bgroup 断言绑定（如 `--position 11:1`），改 fixture 布局要同步脚本。
