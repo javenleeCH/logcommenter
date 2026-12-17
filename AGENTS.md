@@ -161,8 +161,9 @@
   （表达式语句 / DeclStmt / ReturnStmt，父为 CompoundStmt）结尾 `;` 之后——节点 end 口径
   不一（Expr / ReturnStmt 不含 `;`），用 `Lexer::getRawToken`（**返回 true 表示失败**）+
   `findNextToken` 统一。声明的位置命中只看变量名 token（不含初始化器）。
-  `Collector::posHit`：位置命中过目标就不再走整行兜底（否则已注入的文件重复调用会多出
-  `[obs] line N`，破坏幂等）。回归：e2e_bgroup P 组。
+  `Collector::posHits`（逐位置）：命中过目标的位置不再走整行兜底（否则已注入的
+  文件重复调用会多出 `[obs] line N`，破坏幂等）；多位置时未命中任何目标的位置
+  仍各自走整行兜底、同行去重（N6）。回归：e2e_bgroup P 组、e2e_mcp P4b。
 - 两份规划文档（本地 md 与飞书）均已同步为 LLVM/Clang 23.1.3（预编译静态工具链，find_package 消费）。
 
 ## clang resource-dir（核心坑，曾造成连续十余次 CI 失败）

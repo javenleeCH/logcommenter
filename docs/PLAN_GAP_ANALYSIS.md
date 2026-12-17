@@ -159,6 +159,8 @@
 
 `src/clang/engine_match.cpp:786-787` 的整行兜底只在 `edits->empty()` 时触发；MCP `positions[]` 中未落在变量 token 上的位置，在同批其他位置命中时静默无产出。CLI / 插件的单位置调用不受影响。
 
+**2026-12-17 更新**：已改为逐位置判断（`Collector::posHits` 记录命中位置；未命中的位置各自走整行兜底、同行去重），回归 `tools/e2e_mcp.py` P4b。
+
 **N7. E2E 整行场景不再模拟插件的真实调用形态（低）**
 
 `tools/e2e_bgroup.py:241-243` 以 `--var "  Gadget g;" --position 11:1` 模拟“插件会把整行文本当 `--var` 传”；插件自 `78d2b2d` 起整行选区不再传 `--var`（`vscode/src/extension.ts:438-439`）。场景仍覆盖“位置未命中 → 整行兜底”，但注释与调用形态已过期。

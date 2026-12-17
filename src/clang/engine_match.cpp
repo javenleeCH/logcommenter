@@ -224,10 +224,11 @@ struct Collector {
   // 观测表达式用到 std::ostringstream（容器内容打印）：主文件缺 <sstream>
   // 时在 EndSourceFileAction 补一条 include edit。
   bool needsSstream = false;
-  // 位置模式：是否有位置命中了可观测的 AST 目标（变量 / 表达式）。命中即不走
-  // 整行兜底——包括随后因去重或"已观测"而跳过的情况，否则对已注入的文件重复
-  // 调用会多出一行 "[obs] line N"，破坏幂等。
-  bool posHit = false;
+  // 位置模式：记录命中了可观测 AST 目标（变量 / 表达式）的位置。逐位置判断，
+  // 命中的位置不再走整行兜底——包括随后因去重或"已观测"而跳过的情况，否则对
+  // 已注入的文件重复调用会多出一行 "[obs] line N"，破坏幂等。多位置时未命中
+  // 任何目标的位置仍各自走整行兜底（N6）。
+  std::set<std::pair<int, int>> posHits;
 };
 
 class Observer : public MatchFinder::MatchCallback {
@@ -484,11 +485,15 @@ class Observer : public MatchFinder::MatchCallback {
     // 顺序要求：先位置过滤再 seen_ 去重——varDecl 与 declRefExpr 两个 matcher
     // 对同一变量各回调一次，若先去重，"位置在引用处"的命中会被未过位置的声明
     // 命中提前占用 seen_ 而整体落空。
-    if (!args_.positions.empty() &&
-        !anyPositionInRange(
-            res, Ref ? Ref->getSourceRange()
-                     : SourceRange(VD->getLocation(), VD->getLocation())))
-      return;
+    std::vector<std::pair<int, int>> matchedPos;
+    if (!args_.positions.empty()) {
+      const SourceRange R =
+          Ref ? Ref->getSourceRange()
+              : SourceRange(VD->getLocation(), VD->getLocation());
+      for (const auto &lc : args_.positions)
+        if (locInRange(res, R, lc.first, lc.second)) matchedPos.push_back(lc);
+      if (matchedPos.empty()) return;
+    }
     // 多变量模式（MCP vars[]）：matcher 匹配全部声明，这里按名字集合过滤。
     if (args_.positions.empty() && !args_.vars.empty()) {
       const std::string name = VD->getNameAsString();
@@ -509,7 +514,7 @@ class Observer : public MatchFinder::MatchCallback {
     const bool isParam = isa<ParmVarDecl>(VD);
     const bool isLocal = !isParam && VD->getParentFunctionOrMethod() != nullptr;
     if (!isParam && !isLocal && (args_.positions.empty() || !Ref)) return;
-    if (!args_.positions.empty()) col_->posHit = true;
+    for (const auto &lc : matchedPos) col_->posHits.insert(lc);
     if (!seen_.insert(VD->getCanonicalDecl()).second) return;
 
     std::string type = VD->getType().getAsString();
@@ -736,7 +741,7 @@ class Observer : public MatchFinder::MatchCallback {
       auto it = exprCands_.find(lc);
       if (it == exprCands_.end() || len < it->second.len)
         exprCands_[lc] = ExprCand{E, len};
-      col_->posHit = true;
+      col_->posHits.insert(lc);
     }
   }
 
@@ -818,14 +823,6 @@ class Observer : public MatchFinder::MatchCallback {
     const std::string indent = lineIndentAt(SM, at);
     col_->inserts.push_back({at, "\n" + indent + line});
     if (fmt.needsSstream) col_->needsSstream = true;
-  }
-
-  // 位置过滤：多位置任一落在范围上（含边界）即命中。
-  bool anyPositionInRange(const MatchFinder::MatchResult &res,
-                          SourceRange R) const {
-    for (const auto &lc : args_.positions)
-      if (locInRange(res, R, lc.first, lc.second)) return true;
-    return false;
   }
 
   // 位置过滤：传入的 position (line,col) 必须落在范围上（含边界）。
@@ -1103,15 +1100,16 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
   // 容器观测表达式用 std::ostringstream：主文件缺 <sstream> 时补 include。
   if (col.needsSstream) addHeaderInclude(SM, "sstream", edits);
   // 整行模式（产品方案 §3.4：选中整行插入该行前）：position 未落在任何
-  // 变量 token 上（无注入）时，在选中行行首插入一行位置标记日志，缩进跟随
-  // 原行；空行 / 该行已注入过则跳过。多位置（MCP positions[]）逐行兜底、
-  // 同行去重。这里不再要求 var 为空——插件选中整行时会把整行文本当
-  // --var 传过来，按名字匹配必然为空；位置才是语义依据，整行应走兜底
-  // 而不是报 "no matching target found"。
-  if (edits->empty() && !col.posHit && args.action == Action::kInject &&
-      !args.positions.empty()) {
+  // 变量 token / 可观测表达式上（无注入）时，在选中行行首插入一行位置标记
+  // 日志，缩进跟随原行；空行 / 该行已注入过则跳过。多位置（MCP positions[]）
+  // **逐位置**判断：命中过目标的位置跳过（含因幂等/去重而跳过的情况），未命中
+  // 的位置各自走整行兜底、同行去重——同批其他位置命中不再让它们静默丢失（N6）。
+  // 这里不再要求 var 为空——调用方可能把整行文本当 --var 传过来，按名字匹配
+  // 必然为空；位置才是语义依据，整行应走兜底而不是报 "no matching target found"。
+  if (args.action == Action::kInject && !args.positions.empty()) {
     std::set<unsigned> doneLines;
     for (const auto &lc : args.positions) {
+      if (col.posHits.count(lc)) continue;  // 该位置命中过目标，不走整行兜底
       const unsigned L = static_cast<unsigned>(lc.first);
       if (!doneLines.insert(L).second) continue;
       SourceLocation ls = SM.translateLineCol(SM.getMainFileID(), L, 1);

@@ -214,6 +214,22 @@ def main():
         fail("positions[] edits missing targets: %s" % t4)
     print("P4 multi-positions OK")
 
+    # P4b 多位置混合：一个位置命中变量、另一个位置未命中任何目标 → 未命中的
+    #     位置走整行兜底（不能因为同批其他位置命中就静默丢失，N6）。
+    p_ref_line = locate(src, "total", "ref")[0]
+    d4b = c.tool_json(c.call_tool(
+        "inject", {"file": src, "compile_commands": cc,
+                   "positions": [p_total, "%d:1" % p_ref_line]}))
+    e4b = edits_of(d4b)
+    obs4b = [e for e in e4b if "[obs] " in e["text"]]
+    if len(obs4b) != 2:
+        fail("mixed positions[] expected 2 observation edits, got %d: %s" %
+             (len(obs4b), e4b))
+    t4b = " ".join(e["text"] for e in obs4b)
+    if "[obs] total=" not in t4b or ("[obs] line %d" % p_ref_line) not in t4b:
+        fail("mixed positions[] edits wrong: %s" % t4b)
+    print("P4b mixed positions (hit + line fallback) OK")
+
     # P5 comment
     d5 = c.tool_json(c.call_tool("comment", {"file": src,
                                              "compile_commands": cc}))
