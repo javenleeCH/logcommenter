@@ -1,6 +1,6 @@
 # logcommenter 规划 vs 现状差距分析
 
-> **2026-12-17 更新**：VSCode 插件与 MCP registry 上架文件（`vscode/`、`publish-npm.yml`、`publish-vsmp.yml`、`server.json`、`docs/MCP_REGISTRY.md`）已移除；与插件相关的条目（E3、E6、N2 等）随插件移除而不再适用，其余核心条目（P5/P7/P9/N1/N6/N7/N8 等）仍可参考。
+> **2026-12-17 更新**：VSCode 插件与 MCP registry 上架文件（`vscode/`、`publish-npm.yml`、`publish-vsmp.yml`、`server.json`、`docs/MCP_REGISTRY.md`）已移除；与插件相关的条目（E3、E6、N2、N7 等）随插件移除而不再适用。下表为 2026-12-14 快照，此后变化：**P9 已关闭**（friend 注入行带 `// [obs-friend]`，`--strip` 可整行撤销并字节级还原）；**N6 已关闭**（逐位置整行兜底，`Collector::posHits`）；**P7 已落地**（重 TU 提示，仅 stderr 是终端时打印）；**E5 已关闭**（release 矩阵含 macOS arm64）；**E4 已随 README 更新**。仍开放：P5（db 不可读/解析失败不降级）、N1（索引内存峰值）、N8（重 TU 冷解析 2.9s）、E7（部分 fixture 行号耦合）。
 
 > **说明**：本文为 2026-11 历史快照（文末“历史快照”一节为原文，未改动，其中多数条目已修复）；下方“现状复核”为 2026-12-14 的复核结果，“本次复核新发现的差距”为本次复核新增的问题。阅读时请以这两节为准。
 
