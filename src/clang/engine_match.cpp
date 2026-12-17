@@ -342,18 +342,24 @@ class Observer : public MatchFinder::MatchCallback {
 
   // 类内 friend **声明**（规划 §4.1 已拍板方案：声明进类定义、函数定义放 .cpp
   // 且非 inline）。类名取自定义处；非模板、有完整定义的 Record 才支持。
-  static std::string friendDeclText(const std::string &tname,
-                                    const std::string &indent) {
-    return "\n" + indent +
-           "  friend std::ostream& operator<<(std::ostream& _os, const " +
-           tname + "& _v);\n" + indent;
+  // 行尾带 `// [obs-friend]` 标记：--strip 据此整行移除（friend 注入可撤销）。
+  static std::string friendDeclLine(const std::string &tname) {
+    return "  friend std::ostream& operator<<(std::ostream& _os, const " +
+           tname + "& _v); // [obs-friend]\n";
   }
 
   // 非 inline friend 函数**定义**（追加到主文件 .cpp 末尾），函数体读取并
   // 打印该对象的私有成员值：可流式成员直接取值；其余（容器/自定义不可流式
   // 类型）回退为地址 + 类型名，保证生成代码总能编译。
+  // 两个健壮性要点：
+  //   - 类可能位于命名空间（含嵌套）里：friend 声明声明的是类所在命名空间的
+  //     operator<<，定义必须放回同一命名空间（否则 ADL 找不到、参数类型也
+  //     写不出来），故按 DeclContext 链包上 `namespace ... { ... }`，参数
+  //     类型用 getQualifiedNameAsString()；
+  //   - 每行带 `// [obs-friend]` 标记，--strip 整行移除后字节级还原。
   std::string friendDefText(ASTContext &Ctx, const RecordDecl *RD) const {
     const std::string tname = RD->getNameAsString();
+    const std::string qual = RD->getQualifiedNameAsString();
     std::string rhs = "\"" + cStringLiteralBody(tname) + "{\"";
     bool any = false;
     for (const FieldDecl *FD : RD->fields()) {
@@ -381,8 +387,28 @@ class Observer : public MatchFinder::MatchCallback {
       }
     }
     rhs += " << \"}\"";
-    return "std::ostream& operator<<(std::ostream& _os, const " + tname +
-           "& _v) {\n  _os << " + rhs + ";\n  return _os;\n}\n";
+    std::string def = "std::ostream& operator<<(std::ostream& _os, const " +
+                      qual + "& _v) { // [obs-friend]\n";
+    def += "  _os << " + rhs + "; // [obs-friend]\n";
+    def += "  return _os; // [obs-friend]\n";
+    def += "} // [obs-friend]\n";
+    // 包上类所在的命名空间（由内向外）；匿名命名空间用 `namespace {`（同 TU
+    // 内重开仍是同一个匿名命名空间）。
+    std::string open, close;
+    for (const DeclContext *DC = RD->getDeclContext(); DC;
+         DC = DC->getParent()) {
+      const auto *NS = dyn_cast<NamespaceDecl>(DC);
+      if (!NS) continue;
+      const std::string n = NS->getNameAsString();
+      if (n.empty()) {
+        open = "namespace { // [obs-friend]\n" + open;
+        close += "}  // namespace // [obs-friend]\n";
+      } else {
+        open = "namespace " + n + " { // [obs-friend]\n" + open;
+        close += "}  // namespace " + n + " // [obs-friend]\n";
+      }
+    }
+    return open + def + close;
   }
 
   // ---- --comment ----
@@ -509,16 +535,42 @@ class Observer : public MatchFinder::MatchCallback {
       QualType qt = VD->getType().getNonReferenceType().getUnqualifiedType();
       const auto *RT = qt->getAs<RecordType>();
       const RecordDecl *RD = RT ? RT->getDecl()->getDefinition() : nullptr;
-      if (RD && RD->getBraceRange().isValid() && RD->getIdentifier() &&
-          !isTemplatedRecord(RD) && !recordHasStreamOperator(RD)) {
+      // 局部类（定义在函数体内的类）不能注入 friend：C++ 要求局部类的 friend
+      // 函数在类内定义，而本方案把声明与定义拆开（声明进类、定义放文件末尾），
+      // 注入会得到 "cannot define friend function in a local class definition"
+      // 编译不过。跳过 friend，走成员级展开 / 地址兜底。
+      const bool isLocalClass =
+          RD && RD->getParentFunctionOrMethod() != nullptr;
+      if (RD && !isLocalClass && RD->getBraceRange().isValid() &&
+          RD->getIdentifier() && !isTemplatedRecord(RD) &&
+          !recordHasStreamOperator(RD)) {
         SourceLocation be = RD->getBraceRange().getEnd();
         SourceManager &SM = res.Context->getSourceManager();
         if (!SM.isInSystemHeader(be) &&
             SM.getFileCharacteristic(be) == SrcMgr::C_User) {
           if (friended_.insert(RD->getCanonicalDecl()).second) {
             std::string indent = lineIndentAt(SM, be);
+            // 插入点在类右花括号 `}` 之前。若 `}` 独占一行（其前只有空白），
+            // 直接在 `}` 处插入 "  friend ...;\n" + indent —— 不产生多余空行，
+            // --strip 整行删除后字节级还原；若 `}` 与类体代码同行（如单行类），
+            // 退回 "\n" + indent + friend + indent 形式（仍合法）。
+            bool onlyWs = true;
+            {
+              const unsigned off = SM.getFileOffset(be);
+              const FileID fid = SM.getFileID(be);
+              StringRef buf = SM.getBufferData(fid);
+              size_t ls = off;
+              while (ls > 0 && buf[ls - 1] != '\n') --ls;
+              for (size_t k = ls; k < off; ++k) {
+                if (buf[k] != ' ' && buf[k] != '\t' && buf[k] != '\r') {
+                  onlyWs = false;
+                  break;
+                }
+              }
+            }
+            std::string decl = friendDeclLine(RD->getNameAsString());
             col_->friendInserts.push_back(
-                {be, friendDeclText(RD->getNameAsString(), indent)});
+                {be, onlyWs ? decl + indent : "\n" + indent + decl + indent});
             col_->friendDefs.push_back(friendDefText(*res.Context, RD));
           }
           fmt.streamable = true;
@@ -914,7 +966,7 @@ std::string stripLineComments(StringRef line, bool &inBlock) {
   return out;
 }
 
-// 头文件 include edit：主文件已含该 include 则跳过（幂等）；否则插到
+// 头文件 include edit：目标文件已含该 include 则跳过（幂等）；否则插到
 // **文件头 include 块**的最后一条 #include 之后（头部无 include 时插到
 // 文件开头）。真实工程回归（skia SkFontMgr_win_dw.cpp）：EOF 处还有一条
 // #include（供内联定义用），若取全文件最后一条 include，自动补的
@@ -922,9 +974,11 @@ std::string stripLineComments(StringRef line, bool &inBlock) {
 // 因此只统计第一条真实代码行之前的 include；注释/预处理行不算代码
 // （带块注释与字符串字面量状态跟踪）。行尾列语义与观测插入一致
 // （col = 行长+1，插在换行符之前）。
-void addHeaderInclude(SourceManager &SM, const std::string &header,
-                      std::vector<TextEdit> *edits) {
-  const FileID fid = SM.getMainFileID();
+// fid/path：目标文件；主文件传 path 空（保持单文件输出协议），friend 注入
+// 的类所在头文件传其路径（跨文件 edit，file 字段必填）。
+void addHeaderIncludeForFile(SourceManager &SM, FileID fid,
+                             const std::string &path, const std::string &header,
+                             std::vector<TextEdit> *edits) {
   StringRef buf = SM.getBufferData(fid);
   bool has = false, anyInc = false;
   size_t lastIncEnd = 0, pos = 0;
@@ -950,7 +1004,7 @@ void addHeaderInclude(SourceManager &SM, const std::string &header,
     pos = nl + 1;
   }
   if (has) return;
-  TextEdit e;  // file 留空 = 主文件：保持单文件输出协议不变成数组
+  TextEdit e;
   if (anyInc) {
     SourceLocation at = SM.getLocForStartOfFile(fid).getLocWithOffset(
         static_cast<int>(lastIncEnd));
@@ -964,7 +1018,13 @@ void addHeaderInclude(SourceManager &SM, const std::string &header,
     e.text = "#include <" + header + "> // [obs-auto]\n";
   }
   e.end = e.start;
+  if (fid != SM.getMainFileID()) e.file = path;
   edits->push_back(e);
+}
+
+void addHeaderInclude(SourceManager &SM, const std::string &header,
+                      std::vector<TextEdit> *edits) {
+  addHeaderIncludeForFile(SM, SM.getMainFileID(), "", header, edits);
 }
 
 // AST 匹配结果 → TextEdit 协议输出。CLI 的 EndSourceFileAction 与 MCP
@@ -985,7 +1045,9 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
   }
   // friend 注入：目标在类所在文件（通常为头文件，跨文件 TextEdit）。
   // 类定义在主文件（--file）时用 --file 路径，否则用 SourceManager 解析
-  // 出的头文件路径。
+  // 出的头文件路径。头文件缺 <ostream> 时补 `#include <ostream> // [obs-auto]`
+  // （friend 声明用到 std::ostream；头文件被主文件先 include 时没有它编译不过）。
+  std::set<std::string> ostreamAdded;
   for (auto &p : col.friendInserts) {
     FileID fid = SM.getFileID(p.first);
     TextEdit e;
@@ -998,31 +1060,45 @@ void finalizeEdits(SourceManager &SM, const CliArgs &args, Collector &col,
     } else {
       std::string f = SM.getFilename(p.first).str();
       e.file = f.empty() ? args.file : f;
+      if (!e.file.empty() && ostreamAdded.insert(e.file).second)
+        addHeaderIncludeForFile(SM, fid, e.file, "ostream", edits);
     }
     edits->push_back(e);
   }
-  // friend 函数定义：非 inline，追加到主文件 .cpp 末尾（规划 §4.1 拍板方案：
-  // 声明进类定义、定义放 .cpp）。插入点取“最后一个换行符之前”的行尾列，
-  // 不依赖“文件末尾空行”是否存在（VSCode applyEdit / splitlines 视图里
-  // 末尾换行后没有独立空行，按 N+1 行插入会越界）。
+  // friend 函数定义：非 inline，追加到主文件末尾（规划 §4.1 拍板方案：声明进
+  // 类定义、定义放 .cpp）。插入点取**最后一个内容行的行尾**（col = 行长+1）：
+  // splitlines / 编辑器视图里文件以换行结尾时没有独立的 N+1 行，按 N+1 行
+  // 插入会越界；文本以 "\n" 开头接在末行之后。不插空行——--strip 整行删除带
+  // `// [obs-friend]` 标记的定义行后字节级还原（文件不以换行结尾时最后一行
+  // 由 kEof 路径一起删掉，同样字节级还原）。
   if (!col.friendDefs.empty()) {
     const FileID fid = SM.getMainFileID();
     StringRef buf = SM.getBufferData(fid);
-    size_t end = buf.size();
-    if (end > 0 && buf[end - 1] == '\n') --end;
-    if (end > 0 && buf[end - 1] == '\r') --end;
-    SourceLocation at =
-        SM.getLocForStartOfFile(fid).getLocWithOffset(static_cast<int>(end));
-    if (at.isValid()) {
-      TextEdit e;
-      e.start.line = static_cast<int>(SM.getSpellingLineNumber(at));
-      e.start.col = static_cast<int>(SM.getSpellingColumnNumber(at));
-      e.end = e.start;
-      e.file = args.file;
-      e.text = (end == 0 ? "" : "\n\n");
-      for (const std::string &def : col.friendDefs) e.text += def + "\n";
-      edits->push_back(e);
+    const bool trailingNl = !buf.empty() && buf.back() == '\n';
+    size_t contentEnd = buf.size();
+    if (trailingNl) {
+      --contentEnd;
+      if (contentEnd > 0 && buf[contentEnd - 1] == '\r') --contentEnd;
     }
+    size_t lineStart = 0;
+    for (size_t i = contentEnd; i-- > 0;)
+      if (buf[i] == '\n') {
+        lineStart = i + 1;
+        break;
+      }
+    int line = 1;
+    for (size_t i = 0; i < lineStart; ++i)
+      if (buf[i] == '\n') ++line;
+    TextEdit e;
+    e.start.line = line;
+    e.start.col = static_cast<int>(contentEnd - lineStart) + 1;
+    e.end = e.start;
+    e.file = args.file;
+    std::string body;
+    for (const std::string &def : col.friendDefs) body += def;
+    while (!body.empty() && body.back() == '\n') body.pop_back();
+    e.text = "\n" + body;
+    edits->push_back(e);
   }
   // 容器观测表达式用 std::ostringstream：主文件缺 <sstream> 时补 include。
   if (col.needsSstream) addHeaderInclude(SM, "sstream", edits);

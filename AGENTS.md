@@ -79,10 +79,11 @@
   applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、start<end
   为区间替换、CRLF/BOM 保持、多行文本按目标行尾风格真实换行），实现见
   src/logengine/file_apply.{h,cpp}。
-- `--strip`（加观测→撤观测闭环）：纯文本按行含 `"[obs]` 或 `// [obs-auto]`
-  约定整行删除（含被注释的观测行与引擎自动补的 include；friend 声明/定义不动），
-  无需 compile_commands，支持目录批量；实现 `src/logengine/strip.{h,cpp}`
-  （纯逻辑，BOM 由调用方剥离）。末行无换行时从上一行行尾删起不留空尾行。
+- `--strip`（加观测→撤观测闭环）：纯文本按行含 `"[obs]`、`// [obs-auto]` 或
+  `// [obs-friend]` 约定整行删除（含被注释的观测行、引擎自动补的 include、`--friend`
+  注入的声明/定义行），无需 compile_commands，支持目录批量；实现
+  `src/logengine/strip.{h,cpp}`（纯逻辑，BOM 由调用方剥离）。末行无换行时从上一行
+  行尾删起不留空尾行。
   **同行尾随代码**：观测语句后还有真实代码（注入点落在同行代码之前，代码被
   带到观测行）时改为**连接删除**——删"上一行行尾→观测语句结束"（obsStmtEnd
   跟踪字面量/括号深度/注释找深度 0 的 ';'，容器 IIFE 内层 ';' 不误判），
@@ -139,6 +140,20 @@
   成员逐个走 `formatForQualType`（容器成员展开）；数组成员打首元素地址（char[N] 可能
   未终止，不按 C 串读）、位域直接读、取不了地址的位域与 volatile 成员跳过。回归：
   e2e_bgroup Q 组（E/F 场景随之改为"不注入 friend + 展开 public 成员"）。
+- `--friend` 注入的三个健壮性约定（2026-12-17，回归 e2e_bgroup R 组）：
+  1. 类在命名空间里时，friend 声明声明的是类所在命名空间的 `operator<<`，定义必须
+     **包回同一命名空间**并用 `getQualifiedNameAsString()` 限定参数类型（否则 ADL
+     找不到 / 参数类型不可见，编译不过）；嵌套命名空间逐层包，匿名命名空间用
+     `namespace {`。
+  2. friend 声明用到 `std::ostream`：类所在**头文件缺 `<ostream>` 时自动补**
+     `#include <ostream> // [obs-auto]`（`addHeaderIncludeForFile`，插在头文件
+     文件头 include 块；主文件已有 `<iostream>` 不够——头文件可能先于它被 include）。
+  3. **局部类**（`getParentFunctionOrMethod() != nullptr`）跳过 friend：C++ 要求
+     局部类的 friend 函数在类内定义，声明/定义拆开会编译不过；回退成员级展开。
+  注入行（声明 + 定义 + 命名空间包裹行）一律带 `// [obs-friend]` 标记，`--strip`
+  整行移除后字节级还原；friend 定义插在主文件**最后一个内容行的行尾**（col=行长+1，
+  splitlines 视图没有 N+1 行），不插空行。fixture 注释里不要字面写 `// [obs-auto]`
+  或 `// [obs-friend]`（strip 是文本约定，会删掉注释行）。
 - 表达式级观测（position 模式）：`--position` 落在 `obj.field` / `p->field` / `arr[i]` /
   `*p` 上时观测该表达式（`engine_match.cpp` 的 `handleExpr`/`emitExpr`）。只接受可安全
   重复求值的纯左值（成员访问 / 内建下标 / 解引用，无调用、赋值、自增自减、重载运算符）；

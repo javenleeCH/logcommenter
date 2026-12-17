@@ -55,6 +55,31 @@ TEST_CASE(strip_commented_obs_removed) {
   EXPECT_EQ(es[0].start.line, 1);
 }
 
+TEST_CASE(strip_friend_lines_removed) {
+  // --friend 注入的声明/定义行带 // [obs-friend] 标记，与 [obs-auto] 一样整行删除
+  std::string data =
+      "struct G {\n"
+      "  int x = 1;\n"
+      "  friend std::ostream& operator<<(std::ostream& _os, const G& _v); "
+      "// [obs-friend]\n"
+      "};\n"
+      "namespace app { // [obs-friend]\n"
+      "std::ostream& operator<<(std::ostream& _os, const app::G& _v) { "
+      "// [obs-friend]\n"
+      "  _os << \"G{\" << _v.x << \"}\"; // [obs-friend]\n"
+      "  return _os; // [obs-friend]\n"
+      "} // [obs-friend]\n"
+      "}  // namespace app // [obs-friend]\n"
+      "int main() { return 0; }\n";
+  auto es = stripObsEdits(data);
+  // 7 行 friend/namespace 标记行（3 行声明 + 5 行定义块 = 3..10 行）：每行一条整行删除
+  EXPECT_EQ(static_cast<int>(es.size()), 7);
+  EXPECT_EQ(es[0].start.line, 3);
+  EXPECT_EQ(es[6].start.line, 10);
+  // 未被标记的类定义与 main 保留
+  for (const auto &e : es) EXPECT_TRUE(e.text.empty());
+}
+
 TEST_CASE(strip_last_line_no_newline) {
   // 末行无换行：从上一行行尾删起（连同换行符），不留空尾行
   auto es = stripObsEdits("int a;\nstd::cout << \"[obs] a=\" << a;");

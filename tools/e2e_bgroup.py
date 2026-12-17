@@ -27,6 +27,9 @@
      apply 后可编译、幂等、strip 字节级还原
   Q. 成员级展开（member_sample.cpp）：无 operator<< 的 struct 逐个打印 public
      成员（不改头文件）；无 public 成员的 class 仍走地址兜底；可编译/幂等/strip
+  R. --friend 健壮性与撤销闭环（ns_friend_sample.cpp + local_friend_sample.cpp）：
+     命名空间类（friend 定义包回命名空间 + 限定类型名）、头文件缺 <ostream> 自动
+     补 include、局部类跳过 friend 回退成员展开；apply 可编译、幂等、strip 字节级还原
 
 """
 import glob
@@ -752,6 +755,115 @@ def main():
         fail("member strip did not restore bytes")
     os.remove(mapplied)
     clean(cc_q, cc_qa)
+
+    # R) --friend 健壮性与撤销闭环：命名空间类 + 头文件缺 <ostream> +
+    #    局部类跳过 + --strip 撤销（字节级还原）。
+    ns_src = os.path.join(e2e_dir, "ns_friend_sample.cpp")
+    ns_hdr = os.path.join(e2e_dir, "ns_friend_widget.h")
+    cc_r = os.path.join(e2e_dir, "cc_nsfriend.json")
+    with open(cc_r, "w", encoding="utf-8") as f:
+        json.dump([{"file": ns_src, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, ns_src)}], f)
+    d = run(exe, ["--inject", "--file", ns_src, "--var", "g", "--friend",
+                  "--compile-commands", cc_r])
+    if not isinstance(d, list) or len(d) != 2:
+        fail("ns friend inject should emit 2 file groups: %s" % json.dumps(d))
+    ns_main_edits = ns_hdr_edits = None
+    for g in d:
+        f = g["file"].replace("\\", "/")
+        if f.endswith("ns_friend_sample.cpp"):
+            ns_main_edits = g["edits"]
+        elif f.endswith("ns_friend_widget.h"):
+            ns_hdr_edits = g["edits"]
+    if ns_main_edits is None or ns_hdr_edits is None:
+        fail("ns friend missing cpp/header group: %s" % json.dumps(d))
+    mt = " ".join(e["text"] for e in ns_main_edits)
+    ht = " ".join(e["text"] for e in ns_hdr_edits)
+    for frag in ("namespace app { // [obs-friend]",
+                 "namespace detail { // [obs-friend]",
+                 "const app::detail::Gadget& _v)", "// [obs-friend]"):
+        if frag not in mt:
+            fail("ns friend definition missing %r: %s" % (frag, mt))
+    for frag in ("friend std::ostream& operator<<(std::ostream& _os, "
+                 "const Gadget& _v); // [obs-friend]",
+                 "#include <ostream> // [obs-auto]"):
+        if frag not in ht:
+            fail("ns friend header edit missing %r: %s" % (frag, ht))
+    # 应用到副本 → 可编译 → 再注入幂等 → strip 两文件字节级还原
+    ns_main_applied = os.path.join(e2e_dir, "ns_friend_applied.cpp")
+    ns_hdr_applied = os.path.join(e2e_dir, "ns_friend_widget_e2e.h")
+    with open(ns_hdr_applied, "w", encoding="utf-8", newline="") as f:
+        f.write(apply_edits(ns_hdr, ns_hdr_edits))
+    content = apply_edits(ns_src, ns_main_edits)
+    content = content.replace('"ns_friend_widget.h"',
+                              '"ns_friend_widget_e2e.h"')
+    with open(ns_main_applied, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
+                        ns_main_applied], capture_output=True, text=True,
+                       encoding="utf-8")
+    if r.returncode != 0:
+        fail("ns friend applied copy does not compile:\n%s\n%s" %
+             (r.stdout, r.stderr))
+    cc_ra = os.path.join(e2e_dir, "cc_nsfriend_applied.json")
+    with open(cc_ra, "w", encoding="utf-8") as f:
+        json.dump([{"file": ns_main_applied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, ns_main_applied)}], f)
+    d = run(exe, ["--inject", "--file", ns_main_applied, "--var", "g",
+                  "--friend", "--compile-commands", cc_ra])
+    n = len(d) if isinstance(d, list) else len(d["edits"])
+    if n != 0:
+        fail("ns friend not idempotent: %s" % json.dumps(d))
+    # strip 撤销：主文件（含替换过的 include 名）与头文件都应字节级还原
+    run(exe, ["--strip", "--file", ns_main_applied, "--write"])
+    run(exe, ["--strip", "--file", ns_hdr_applied, "--write"])
+    expected_main = open(ns_src, "rb").read().replace(
+        b'"ns_friend_widget.h"', b'"ns_friend_widget_e2e.h"')
+    if open(ns_main_applied, "rb").read() != expected_main:
+        fail("ns friend strip did not restore main bytes")
+    if open(ns_hdr_applied, "rb").read() != open(ns_hdr, "rb").read():
+        fail("ns friend strip did not restore header bytes")
+    os.remove(ns_main_applied)
+    os.remove(ns_hdr_applied)
+
+    # 局部类：--friend 应跳过（C++ 不允许把局部类的 friend 定义拆到类外），
+    # 回退成员级展开，且 apply 后可编译。
+    lsrc = os.path.join(e2e_dir, "local_friend_sample.cpp")
+    cc_l = os.path.join(e2e_dir, "cc_localfriend.json")
+    with open(cc_l, "w", encoding="utf-8") as f:
+        json.dump([{"file": lsrc, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, lsrc)}], f)
+    d = run(exe, ["--inject", "--file", lsrc, "--var", "l", "--friend",
+                  "--compile-commands", cc_l])
+    t = json.dumps(d)
+    et = json.dumps(d.get("edits", [])) if isinstance(d, dict) else t
+    if isinstance(d, list) or "friend" in et or "operator<<" in et:
+        fail("local class must skip friend injection: %s" % t)
+    if "_mo.level" not in et:
+        fail("local class should fall back to member expansion: %s" % t)
+    lapplied = os.path.join(e2e_dir, "local_friend_applied.cpp")
+    shutil.copyfile(lsrc, lapplied)
+    cc_la = os.path.join(e2e_dir, "cc_localfriend_applied.json")
+    with open(cc_la, "w", encoding="utf-8") as f:
+        json.dump([{"file": lapplied, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only -I%s %s" %
+                    (e2e_dir, lapplied)}], f)
+    d = run(exe, ["--inject", "--file", lapplied, "--var", "l", "--friend",
+                  "--compile-commands", cc_la])
+    content = apply_edits(lapplied, d["edits"])
+    with open(lapplied, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    r = subprocess.run([cc, "-std=c++17", "-fsyntax-only", "-I", e2e_dir,
+                        lapplied], capture_output=True, text=True,
+                       encoding="utf-8")
+    if r.returncode != 0:
+        fail("local class applied copy does not compile:\n%s\n%s" %
+             (r.stdout, r.stderr))
+    os.remove(lapplied)
+    clean(cc_r, cc_ra, cc_l, cc_la)
 
     clean(hdr_e2e, applied, cc_path, applied_cc)
     print("E2E B-group (lookup/friend/multi-file/idempotent/fallback) OK")

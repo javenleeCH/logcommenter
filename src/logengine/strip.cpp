@@ -88,13 +88,15 @@ std::vector<TextEdit> stripObsEdits(const std::string &data) {
   const size_t n = lines.size();
 
   // 第一遍：分类。观测标记约定：字符串字面量以 "[obs] 开头（含被 // 注释掉的
-  // 观测行）；或引擎自动补的 include 行（带 // [obs-auto] 标记，见
-  // addHeaderInclude）——两类都删除，保证 inject→strip 字节级还原。
+  // 观测行）；引擎自动补的 include 行（带 // [obs-auto] 标记）；friend 注入的
+  // 声明/定义行（带 // [obs-friend] 标记）——三类都删除，保证 inject→strip
+  // 字节级还原（friend 注入可撤销）。
   std::vector<Kind> kinds(n, Kind::kKeep);
   std::vector<size_t> cuts(n, 0);  // kConnect：语句结束（';' 之后）的行内偏移
   for (size_t i = 0; i < n; ++i) {
     if (lines[i].find("\"[obs]") == std::string::npos &&
-        lines[i].find("// [obs-auto]") == std::string::npos)
+        lines[i].find("// [obs-auto]") == std::string::npos &&
+        lines[i].find("// [obs-friend]") == std::string::npos)
       continue;
     // 同行尾随代码：注入点落在 ';' 后、同行后续代码之前时，后续代码被带到
     // 观测行上（如 "log; int y;"）。整行删除会丢原代码——改为连接删除。

@@ -74,6 +74,7 @@
 
 - 已关闭：`src/logengine/strip.cpp:47-109` 按 `"[obs]` / `// [obs-auto]` 约定整行删除（同行尾随代码连接删除），与 `--inject` 构成闭环；插件命令 `logcommenter.strip`（`vscode/package.json:39-42, 62-65, 67-73`；`vscode/src/extension.ts:504-541`，目录递归带模态确认）。回归 `tools/e2e_bgroup.py:423-495`（M）、`tools/e2e_mcp.py:202-240`（P6）。
 - 仍开放：没有显式“撤销 / 回退”命令；friend 注入的声明与定义 `--strip` 不动（`src/logengine/strip.cpp:73-75` 只认两个标记；`vscode/src/extension.ts:521-522` 提示“friend 注入不受影响”），误注入只能靠编辑器 undo。
+- **2026-12-17 更新**：friend 注入行已带 `// [obs-friend]` 标记，`--strip` 可整行移除并字节级还原（命名空间包裹行、头文件自动补的 `<ostream>` include 一并撤销）；仍无独立 undo 命令。
 
 **P10 已关闭。** `src/clang/engine_match.cpp:428-435` 地址兜底文本含 `" type=" + 类型名`；friend 定义的成员兜底同样带类型名（`:270-272`）。提交 `78d2b2d`。
 
