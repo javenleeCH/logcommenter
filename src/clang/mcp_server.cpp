@@ -220,6 +220,12 @@ ToolOut dispatchTool(const std::string &name, const JsonValue &args,
       a.line = a.positions[0].first;
       a.col = a.positions[0].second;
     }
+    // 缺目标：既无 var/vars 也无 position/positions 时没有可观测对象，
+    // 静默返回空 edits 容易让调用方误以为"已注入但无输出"，直接报参数错。
+    if (a.vars.empty() && a.positions.empty()) {
+      *paramErr = "inject: need var/vars or position/positions";
+      return o;
+    }
     return toolInject(a, exePath, session);
   }
   *paramErr = "unknown tool: " + name;

@@ -342,6 +342,10 @@ def main():
     r = c.call_tool("inject", {"compile_commands": cc})
     if r.get("error", {}).get("code") != -32602:
         fail("missing file should be -32602: %s" % r)
+    # inject 缺目标（既无 var/vars 也无 position/positions）→ -32602
+    r = c.call_tool("inject", {"file": src, "compile_commands": cc})
+    if r.get("error", {}).get("code") != -32602:
+        fail("inject without target should be -32602: %s" % r)
     r = c.call_tool("nope", {"file": src})
     if r.get("error", {}).get("code") != -32602:
         fail("unknown tool should be -32602: %s" % r)

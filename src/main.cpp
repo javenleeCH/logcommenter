@@ -92,6 +92,13 @@ int main(int argc, const char **argv) {
     usage(argv[0]);
     return 2;
   }
+  // --inject 必须有目标：--var 或 --position（否则引擎匹配不到任何东西，
+  // 静默输出空 edits 会让调用方误以为已注入）。
+  if (a.action == Action::kInject && a.vars.empty() && a.positions.empty()) {
+    std::fprintf(stderr, "error: --inject needs --var or --position\n");
+    usage(argv[0]);
+    return 2;
+  }
   // --strip：纯文本移除观测行，无需 compile_commands；文件/目录均可
   if (a.action == Action::kStrip) return emitOps(runStripOps(a));
   // 未显式给 --compile-commands：自 --file 所在目录逐级向上探测

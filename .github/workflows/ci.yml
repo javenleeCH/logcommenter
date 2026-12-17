@@ -164,6 +164,16 @@ jobs:
           # 位置由 tools/e2e_locate.py 按 token 定位（不再写死行号，改样例布局不红门禁）
           POS_DECL=$(python3 tools/e2e_locate.py src/sample.cpp total decl)
           POS_REF=$(python3 tools/e2e_locate.py src/sample.cpp total ref)
+          # --inject 缺目标（既无 --var 也无 --position）→ 参数错退出 2（不静默空 edits）
+          set +e
+          "$EXE" --inject --file src/sample.cpp \
+            --compile-commands "$BD/compile_commands.json" >/dev/null 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 2 ]; then
+            echo "FAIL: --inject without target expected exit 2, got $rc" >&2
+            exit 1
+          fi
           # --comment：sample.cpp 中含 pengtest 的日志应被注释（输出 TextEdit "// "）
           "$EXE" --comment --file src/sample.cpp \
             --compile-commands "$BD/compile_commands.json" > /tmp/e2e_comment.json
