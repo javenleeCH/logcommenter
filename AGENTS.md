@@ -34,8 +34,9 @@
   `check_eol.py --index` 查暂存/提交索引。改 C++ 后先跑 clang-format -i。
 - 覆盖率门禁（仅 Linux）：core job 用 gcovr 统计 `src/logengine` 行覆盖（下限 85%，
   实测 91.8%）；ast job Linux 在上面的 Configure 额外加 `--coverage` 编译/链接，跑完
-  单测与全部 E2E 后由 gcovr 统计 `src/clang` 行覆盖（见 ci.yml 的
-  `Coverage gate (ast engine, gcov)`；阈值是棘轮门禁，改引擎代码后不要下调）。
+  单测与全部 E2E 后由 gcovr 统计 `src/clang` 行覆盖（`Coverage gate (ast engine, gcov)`，
+  下限 80%，首测行 85.5%（1366/1598）、函数 96.9%、分支 48.0%；阈值是棘轮门禁，
+  改引擎代码后不要下调）。
 - 重 TU 解析耗时基准（N8，本地/可选）：`python3 tools/bench_parse.py <logcommenter>
   [headers=80] [per_header=12]` 生成合成重模板工程，测 cold / PCH 暖解析 / MCP 首次
   parse / AST 缓存命中；仅作基准，不进 CI 门禁（runner 计时抖动）。

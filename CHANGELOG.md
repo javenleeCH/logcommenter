@@ -51,8 +51,9 @@
   文本降级 / 降级 / strip ops）。
 - **质量门禁**：`check_eol.py`（LF，按提交索引查）、`check_format.py`（钉版本
   clang-format）、core 行覆盖率门禁（gcovr，`src/logengine` ≥ 85%，实测 91.8%）、
-  `src/clang` 行覆盖率统计（Linux ast job）、500 随机种子 inject→strip 字节级还原
-  属性测试、E2E 位置按 token 定位（`tools/e2e_locate.py`，B 组剩余硬编码行号已解耦）。
+  `src/clang` 行覆盖率门禁（Linux ast job，实测行 85.5%（1366/1598）、函数 96.9%，
+  门禁 ≥ 80）、500 随机种子 inject→strip 字节级还原属性测试、E2E 位置按 token 定位
+  （`tools/e2e_locate.py`，B 组剩余硬编码行号已解耦）。
 - **索引内存优化（N1）**：`CompileIndex` 内部改为「排序定长记录数组（48B/条）+ 连续字符串池 + 紧凑归一键表」，不再为每条目分配红黑树节点与多份堆字符串；`scanEntries` 直接流式写入紧凑存储。实测（Windows MSVC release）：100MB/17 万条峰值 RSS **151.6MB → 54.5MB**；300MB/50 万条 **437MB → 156MB**（-64%，远低于门禁 512MB）；单条定位 0.043ms、build/save/load 也均下降。`.logc-idx` v4 缓存格式、相对路径绝对键、归一查询与 last-wins/first-wins 语义保持不变（443,756 项差分校验 0 mismatch）。
 - **文档**：新增英文 [README.en.md](README.en.md)、[CONTRIBUTING.md](CONTRIBUTING.md)、
   [LICENSE](LICENSE)、本 CHANGELOG；[docs/SCORECARD.md](docs/SCORECARD.md) 与

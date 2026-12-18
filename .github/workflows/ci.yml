@@ -237,12 +237,12 @@ jobs:
 
       # 引擎层覆盖率（仅 Linux）：GCC --coverage 已在上面的 Configure 打开。
       # 统计 src/clang 行覆盖（engine 单测 + CLI E2E/B 组/MCP 全量跑完后累积）。
-      # 下限是棘轮门槛（防止回落），覆盖提升后同步上调。
+      # 下限是棘轮门槛（防止回落）：首测 85.5%（1366/1598），门禁定 80 留少量余量。
       - name: Coverage gate (ast engine, gcov)
         if: runner.os == 'Linux'
         run: |
           python3 -m venv /tmp/covast-venv
           /tmp/covast-venv/bin/pip install --quiet gcovr
           /tmp/covast-venv/bin/gcovr --root . --filter src/clang \
-            --print-summary --fail-under-line 50
+            --print-summary --fail-under-line 80
         shell: bash
