@@ -442,6 +442,20 @@ bool fallbackMulti(const CliArgs &args, std::vector<TextEdit> *edits,
   return anyOk;
 }
 
+bool degradeToTemplate(const CliArgs &args, std::vector<TextEdit> *edits,
+                       std::string *err, std::string *warn,
+                       const std::string &reason) {
+  if (edits) edits->clear();
+  std::string ferr;
+  if (!fallbackMulti(args, edits, &ferr)) {
+    if (err) *err = reason.empty() ? ferr : reason + "；模板降级失败: " + ferr;
+    return false;
+  }
+  if (err) err->clear();
+  if (warn) *warn = reason + "；已降级为模板日志（未做 AST 解析）";
+  return true;
+}
+
 bool prepareEngine(CompileIndex &idx, const CliArgs &args,
                    const std::string &compileJson, const std::string &exePath,
                    EnginePrep *prep, std::string *err, std::string *warn) {
@@ -460,7 +474,16 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
   std::string cache = cc + ".logc-idx";
   if (idx.size() == 0 || idx.isStale()) {
     if (!idx.loadCache(cache, cc) || idx.isStale()) {
-      if (!idx.build(cc, err)) return false;
+      std::string berr;
+      if (!idx.build(cc, &berr)) {
+        // P5 / 规划 §6.1：db 不可读或损坏同样不中断操作——不写缓存、走模板降级。
+        if (err) err->clear();
+        if (warn)
+          *warn = "compile_commands unavailable (" + berr +
+                  ")；已降级为模板日志（未做 AST 解析）";
+        prep->found = false;
+        return true;
+      }
       idx.saveCache(cache);
     }
   }
@@ -504,15 +527,23 @@ bool prepareEngine(CompileIndex &idx, const CliArgs &args,
   if (g_timer) g_timer->mark("pch-decide");
   prep->tmpDb = writeSingleEntryDb(entry);
   if (prep->tmpDb.empty()) {
-    if (err) *err = "cannot create temp compile db";
-    return false;
+    if (err) err->clear();
+    if (warn)
+      *warn =
+          "cannot create temp compile db；已降级为模板日志（未做 AST 解析）";
+    prep->found = false;
+    return true;
   }
   std::string loadErr;
   prep->db = JSONCompilationDatabase::loadFromFile(
       prep->tmpDb, loadErr, JSONCommandLineSyntax::AutoDetect);
   if (!prep->db) {
-    if (err) *err = "bad compile db: " + loadErr;
-    return false;
+    if (err) err->clear();
+    if (warn)
+      *warn =
+          "bad compile db (" + loadErr + ")；已降级为模板日志（未做 AST 解析）";
+    prep->found = false;
+    return true;
   }
   if (g_timer) g_timer->mark("db-setup");
   return true;
@@ -573,10 +604,14 @@ bool runClangEngine(const CliArgs &args, const std::string &compileJson,
   tm.mark("teardown");
   tm.total();
   g_timer = nullptr;
-  if (rc != 0 && err && err->empty()) {
-    *err = "clang tool failed with code " + std::to_string(rc);
+  if (rc != 0) {
+    // P5 / 规划 §6.1：参数过期、缺头文件等解析失败 → 不中断操作，降级模板日志。
+    std::string reason = "clang parse failed";
+    if (err && !err->empty()) reason += ": " + *err;
+    else reason += " with code " + std::to_string(rc);
+    return degradeToTemplate(args, edits, err, warn, reason);
   }
-  return rc == 0;
+  return true;
 }
 
 }  // namespace logc

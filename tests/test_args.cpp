@@ -117,6 +117,21 @@ TEST_CASE(args_unknown_option) {
   EXPECT_FALSE(a.error.empty());
 }
 
+TEST_CASE(args_version_flag) {
+  // --version 单独使用即合法：不需要动作/文件，main 打印版本后退出 0
+  auto a = parseVec({"prog", "--version"});
+  EXPECT_TRUE(a.error.empty());
+  EXPECT_TRUE(a.version);
+  EXPECT_TRUE(a.action == Action::kNone);
+  // 与动作同时给出时 version 仍被识别（main 优先打印版本）
+  auto b = parseVec({"prog", "--version", "--strip", "--file", "x.cpp"});
+  EXPECT_TRUE(b.error.empty());
+  EXPECT_TRUE(b.version);
+  // 默认关闭
+  auto c = parseVec({"prog", "--help"});
+  EXPECT_FALSE(c.version);
+}
+
 TEST_CASE(args_bad_position) {
   std::vector<const char *> v = {"prog", "--inject", "--position", "abc:def"};
   auto a = parseVec(v);

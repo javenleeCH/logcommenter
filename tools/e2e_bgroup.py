@@ -238,28 +238,35 @@ def main():
                       "--compile-commands", cc_noise])
     if isinstance(d_var, list) or len(d_var["edits"]) != 1:
         fail("noise: --var should yield exactly 1 edit: %s" % json.dumps(d_var))
-    if d_var["edits"][0]["range"]["start"]["line"] != 11:
-        fail("noise: edit should be at main-file decl line 11: %s" % json.dumps(d_var))
-    # position 11:14 落在主文件 imageCount 声明 token；头文件第 11 行同名局部
-    # 行号撞号不得混入。
-    d_pos = run(exe, ["--inject", "--file", noise_src, "--position", "11:14",
+    # 位置按 token 定位（不写死行号）：主文件 main 内的 imageCount 声明 token
+    decl_line, decl_col = find_text(noise_src, "uint32_t imageCount = 42", 1,
+                                    len("uint32_t "))
+    if d_var["edits"][0]["range"]["start"]["line"] != decl_line:
+        fail("noise: edit should be at main-file decl line %d: %s" %
+             (decl_line, json.dumps(d_var)))
+    # position 落在主文件 imageCount 声明 token；头文件同名局部行号撞号不得混入。
+    pos_str = "%d:%d" % (decl_line, decl_col)
+    d_pos = run(exe, ["--inject", "--file", noise_src, "--position", pos_str,
                       "--compile-commands", cc_noise])
     if isinstance(d_pos, list) or len(d_pos["edits"]) != 1:
-        fail("noise: --position should yield exactly 1 edit: %s" % json.dumps(d_pos))
+        fail("noise: --position should yield exactly 1 edit: %s" %
+             json.dumps(d_pos))
     # 调用方可能同时传 --var + --position：位置必须优先于名字（否则同名声明会被
     # 全文件注入；头文件里的 imageCount 行号与主文件撞号）。
     d_pos_var = run(exe, ["--inject", "--file", noise_src, "--var",
-                          "imageCount", "--position", "11:14",
+                          "imageCount", "--position", pos_str,
                           "--compile-commands", cc_noise])
     if isinstance(d_pos_var, list) or len(d_pos_var["edits"]) != 1:
         fail("position must win over --var: %s" % json.dumps(d_pos_var))
 
-    # 整行选区（调用方可能把整行文本当 --var 传）：匹配为空时走整行兜底而非报错。
+    # 整行选区（--var 是整行文本 / 非标识符时匹配为空）：走整行兜底而非报错。
+    gadget_line, _ = find_text(src, "Gadget g;", 1)
     d_line = run(exe, ["--inject", "--file", src, "--var", "  Gadget g;",
-                       "--position", "11:1", "--compile-commands", cc_path])
-    if isinstance(d_line, list) or "[obs] line 11" not in json.dumps(d_line):
-        fail("whole-line selection should fall back to line marker: %s" %
-             json.dumps(d_line))
+                       "--position", "%d:1" % gadget_line,
+                       "--compile-commands", cc_path])
+    if isinstance(d_line, list) or ("[obs] line %d" % gadget_line) not in json.dumps(d_line):
+        fail("whole-line selection should fall back to line marker on line %d: %s" %
+             (gadget_line, json.dumps(d_line)))
 
     # H) PCH 缓存：同步构建（--logc-internal-pch）→ 命中缓存的运行必须与
     #    裸解析产出完全一致的 JSON（等价性），且缓存目录只留当前哈希。
@@ -327,6 +334,52 @@ def main():
     if "[obs] g" not in dt or "(ptr)" not in dt:
         fail("degraded template log missing: %s" % dt)
     clean(cc_missing)
+
+    # I2) P5：compile_commands 不可读 / 不存在同样不中断（不再退出 1）——
+    #     降级为地址形式的模板日志并在 stderr 提示。
+    missing_db = os.path.join(e2e_dir, "no_such_compile_commands.json")
+    r = subprocess.run([exe, "--inject", "--file", src, "--var", "g",
+                        "--compile-commands", missing_db],
+                       capture_output=True, text=True, encoding="utf-8",
+                       env=dict(os.environ, LOGC_DISABLE_PCH="1"))
+    if r.returncode != 0:
+        fail("unreadable compile_commands must degrade, not fail: %s" % r.stderr)
+    if "降级" not in r.stderr:
+        fail("unreadable compile_commands must warn: %s" % r.stderr)
+    dt = json.dumps(json.loads(r.stdout))
+    if "[obs] g" not in dt or "(ptr)" not in dt:
+        fail("unreadable db degraded template log missing: %s" % dt)
+    clean(missing_db)
+
+    # I3) P5：条目存在但解析失败（源码语法错误 / 过期参数）→ 不中断，降级模板
+    #     日志；stderr 保留降级原因与提示。
+    bad_src = os.path.join(e2e_dir, "parse_fail_sample.cpp")
+    with open(bad_src, "w", encoding="utf-8", newline="") as f:
+        f.write("#include <iostream>\n"
+                "int main() {\n"
+                "  int total = 42;\n"
+                "  this is not valid c++ ;;;\n"
+                "  return total;\n"
+                "}\n")
+    cc_bad = os.path.join(e2e_dir, "cc_parse_fail.json")
+    with open(cc_bad, "w", encoding="utf-8") as f:
+        json.dump([{"file": bad_src, "directory": e2e_dir,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % bad_src}], f)
+    r = subprocess.run([exe, "--inject", "--file", bad_src, "--var", "total",
+                        "--compile-commands", cc_bad],
+                       capture_output=True, text=True, encoding="utf-8",
+                       env=dict(os.environ, LOGC_DISABLE_PCH="1"))
+    if r.returncode != 0:
+        fail("parse failure must degrade, not fail: %s" % r.stderr)
+    if "降级" not in r.stderr:
+        fail("parse failure must warn about degradation: %s" % r.stderr)
+    try:
+        dt = json.dumps(json.loads(r.stdout))
+    except ValueError:
+        fail("parse failure degrade did not emit JSON edits: %r" % r.stdout)
+    if "[obs] total" not in dt or "(ptr)" not in dt:
+        fail("parse failure degraded template log missing: %s" % dt)
+    clean(bad_src, cc_bad)
 
     # J) 容器观测（AST 格式表）：vector/map/嵌套容器生成内容打印 IIFE，
     #    首次注入附带 <sstream> include edit；逐个注入到副本后必须能编译；

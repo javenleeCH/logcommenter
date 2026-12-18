@@ -101,6 +101,11 @@ JsonValue toolsList() {
       {{"file", strProp("源文件或目录绝对路径")},
        {"write", boolProp("edit 直接写入目标文件")}},
       {"file"}));
+  tools.push(toolSchema(
+      "stats",
+      "会话运行统计（调优/诊断）：AST 缓存条数/上限/成本估算/预算、命中与未命中、"
+      "逐出、成功 parse、降级、常驻索引数。无需参数。",
+      {}, {}));
   JsonValue r = JsonValue::object();
   r.set("tools", std::move(tools));
   return r;
@@ -142,6 +147,23 @@ ToolOut dispatchTool(const std::string &name, const JsonValue &args,
                      std::string *paramErr) {
   ToolOut o;
   CliArgs a;
+  if (name == "stats") {
+    // 会话可观测性：缓存命中率/内存预算/降级次数等，便于重模板工程调优。
+    EngineSessionStats st = engineSessionStats(session);
+    JsonValue j = JsonValue::object();
+    j.set("cacheEntries", JsonValue::of(static_cast<double>(st.cacheEntries)));
+    j.set("cacheCap", JsonValue::of(static_cast<double>(st.cacheCap)));
+    j.set("usedBytes", JsonValue::of(static_cast<double>(st.usedBytes)));
+    j.set("budgetBytes", JsonValue::of(static_cast<double>(st.budgetBytes)));
+    j.set("cacheHits", JsonValue::of(static_cast<double>(st.cacheHits)));
+    j.set("cacheMisses", JsonValue::of(static_cast<double>(st.cacheMisses)));
+    j.set("evictions", JsonValue::of(static_cast<double>(st.evictions)));
+    j.set("parses", JsonValue::of(static_cast<double>(st.parses)));
+    j.set("fallbacks", JsonValue::of(static_cast<double>(st.fallbacks)));
+    j.set("indexes", JsonValue::of(static_cast<double>(st.indexes)));
+    o.text = j.dump();
+    return o;
+  }
   const JsonValue *file = args.find("file");
   if (!file || !file->isString() || file->str.empty()) {
     *paramErr = "file (non-empty string) is required";
@@ -298,7 +320,8 @@ int runMcpServer(const std::string &exePath) {
           "instructions",
           JsonValue::of(
               "C++ 观测日志工具：inject 注入类型感知日志（返回 1-based TextEdit "
-              "JSON，write=true 落盘），comment 注释标记日志，strip 整行移除观测。"
+              "JSON，write=true 落盘），comment 注释标记日志，strip 整行移除观测，"
+              "stats 查询会话缓存/命中/预算统计。"
               "inject/comment 需要 compile_commands.json（省略则自 file 所在"
               "目录向上探测）；同一文件未修改时重复调用命中 AST 缓存（毫秒级）。"
               "多目标用 vars[]/positions[] 单趟产出。"));

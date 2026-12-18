@@ -82,6 +82,14 @@ void matchAndFinalize(clang::ASTContext &Ctx, clang::SourceManager &SM,
 bool fallbackMulti(const CliArgs &args, std::vector<TextEdit> *edits,
                    std::string *err);
 
+// 编译环境失败 → 文本模板降级（engine_clang.cpp；规划 §6.1 不中断操作）：
+// 清空 edits，走 fallbackMulti；成功则清 err、把 reason + 降级提示写入 warn
+// 并返回 true；降级自身失败返回 false（err = 原因）。db 不可读/损坏、
+// 解析失败都经这里，CLI 与会话共用同一降级语义。
+bool degradeToTemplate(const CliArgs &args, std::vector<TextEdit> *edits,
+                       std::string *err, std::string *warn,
+                       const std::string &reason);
+
 // ---- CLI / 会话共用准备：索引 → 条目 → PCH 决策 → 单条 db ----
 // idx 由调用方持有（CLI 局部 / 会话常驻），失效与重建逻辑只此一份。
 // 失败返回 false（err 承载）；prep->found=false 表示条目缺失，调用方走

@@ -107,6 +107,8 @@ CliArgs parseArgs(int argc, const char **argv) {
       a.internalPch = true;
     } else if (arg == "--help" || arg == "-h") {
       a.help = true;
+    } else if (arg == "--version") {
+      a.version = true;
     } else {
       a.error = "unknown option: " + arg;
       return a;

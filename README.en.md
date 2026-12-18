@@ -28,6 +28,7 @@ Usage:
       [--marker <str>]
   logcommenter --strip --file <path|dir>
   logcommenter --mcp
+  logcommenter --version
 
 Options:
   --inject / --comment        Action: inject observation log / comment marked logs
@@ -35,8 +36,8 @@ Options:
                               marker convention; pure text, no compile_commands
                               needed; directories supported)
   --mcp                       stdio JSON-RPC server mode (MCP): inject/comment/
-                              strip tools, resident index + AST cache (LRU) for
-                              explored TUs, multiple targets in one pass; CLI
+                              strip/stats tools, resident index + AST cache (LRU)
+                              for explored TUs, multiple targets in one pass; CLI
                               usage unchanged
   --file PATH                 Source file to process; may be a directory for
                               --comment/--strip (recursive batch; files with no
@@ -66,10 +67,14 @@ Options:
                               code 1 on write failure
   --compile-commands PATH     path to compile_commands.json (omit to probe upward
                               from --file's directory)
+  --version                   print the version and exit (version comes from CMake
+                              project(VERSION); MCP serverInfo uses the same source)
   --help                      help
 ```
 
 `--compile-commands` may be omitted: `compile_commands.json` is probed upward from `--file`'s directory (nearest first; an error is reported if none is found).
+
+**Graceful degradation (plan §6.1)**: an unreadable/corrupt `compile_commands.json` or a clang parse failure (stale flags, missing headers, syntax errors, etc.) **no longer aborts the operation** — it degrades to template logs (`--inject` emits address-form `[obs] var (ptr)=...`; `--comment` adds `// ` to marked lines as plain text), prints the reason plus a "degraded" warning to stderr (an MCP warning content item), and exits 0. If the fallback itself fails (no target / unreadable source), it still errors. Behaviour change: these cases previously exited 1.
 
 `--inject` locates its target with **either `--var` (by name)** or **`--position` (by cursor position)**. Example output:
 
@@ -108,7 +113,7 @@ src/
 │   ├── engine_session.cpp  # MCP session: resident index + ASTUnit LRU cache (memory budget)
 │   ├── engine_internal.h   # Internal shared declarations of the engine layer (not public API)
 │   ├── ops.*               # File/directory-level operations (batch comment / strip), shared by CLI and MCP
-│   ├── mcp_server.*        # MCP stdio server (JSON-RPC 2.0, three tools)
+│   ├── mcp_server.*        # MCP stdio server (JSON-RPC 2.0, inject/comment/strip/stats tools)
 │   └── type_format.*       # AST type classification → observation expression (container content printing)
 ├── main.cpp                # CLI entry (--mcp switches to server mode)
 └── sample.cpp              # E2E sample (pengtest logs + object/basic-type variables)
@@ -122,7 +127,7 @@ A large monorepo's `compile_commands.json` can reach 1GB. logcommenter **never l
 - At query time it `seek + read`s a **single** entry's compile arguments via the index; normalized path matching goes through a prebuilt lookup table (O(log n), no per-entry linear normalization);
 - `.logc-idx` is invalidated by an mtime+size double check: if `compile_commands.json` is unchanged, the rescan is skipped.
 
-**Performance gate** (CI core job, `tools/bench_big_cc.py`): synthesizes 300MB / 500,000 MSVC-style entries and asserts upper bounds on cold scan, cache round-trip, single-entry lookup time and peak RSS. Measured (local Windows machine): cold scan 1.4s, cache load 0.9s, single-entry lookup 0.08ms, peak RSS 410MB.
+**Performance gate** (CI core job, `tools/bench_big_cc.py`): synthesizes 300MB / 500,000 MSVC-style entries and asserts upper bounds on cold scan, cache round-trip, single-entry lookup time and peak RSS. Measured (local Windows machine, v0.6.0 compact index): 100MB / 170k entries build 0.44s, save 0.20s, load 0.23s, single-entry lookup 0.043ms, peak RSS **54MB**; 300MB / 500k entries build 1.31s, save 0.58s, load 0.70s, lookup 0.043ms, peak RSS **156MB** (down from 437MB, -64%).
 
 ### PCH acceleration for heavy template headers
 
@@ -138,10 +143,11 @@ Measured (Vulkan tutorial project, vulkan.hpp + glm + glfw, 55,000 lines of temp
 
 Per-phase timing (`LOGC_TIMING=1`) shows **88–92% of the time is spent in clang parsing the main file + AST matching**, while index/lookup/setup total <60ms. PCH can only speed up "parsing", but observing the same file repeatedly (agent loops, interactive debugging) still requires a re-parse every time. `--mcp` turns the tool into a **stdio JSON-RPC (MCP) server**: the process stays resident and the ASTs of explored TUs are kept alive in memory, so subsequent calls **only re-run the matcher** and parsing is skipped entirely.
 
-- **Protocol**: MCP stdio transport (JSON-RPC 2.0, line-delimited framing), `initialize` / `tools/list` / `tools/call` / `ping`; stdout carries only protocol messages, logs/timing go to stderr. Three tools: `inject` / `comment` / `strip`, with arguments mirroring the CLI (`file`, `compile_commands`, `marker`, `template`, `friend`, `write`…; `compile_commands` may be omitted and is probed as in the CLI), returning the same 1-based TextEdit JSON. When `tools/call` carries `params._meta.progressToken`, one `notifications/progress` is sent immediately and then one per second while the engine runs (cold parses of heavy TUs can take seconds); without a token nothing is sent.
+- **Protocol**: MCP stdio transport (JSON-RPC 2.0, line-delimited framing), `initialize` / `tools/list` / `tools/call` / `ping`; stdout carries only protocol messages, logs/timing go to stderr. Four tools: `inject` / `comment` / `strip` / `stats`; the first three mirror the CLI (`file`, `compile_commands`, `marker`, `template`, `friend`, `write`…; `compile_commands` may be omitted and is probed as in the CLI), returning the same 1-based TextEdit JSON. When `tools/call` carries `params._meta.progressToken`, one `notifications/progress` is sent immediately and then one per second while the engine runs (cold parses of heavy TUs can take seconds); without a token nothing is sent. `stats` takes no arguments and returns session counters: cached AST entries / cap / estimated cost / memory budget, hits / misses, evictions, successful parses, fallbacks, resident indexes (for tuning `LOGC_AST_CACHE_MB` and diagnosing cache misses on heavy-template projects).
+- **Degradation**: an unreadable/corrupt `compile_commands` or a parse failure in the session also degrades to template logs (a `warning: ...已降级...` content item plus the TextEdit JSON), never `isError`.
 - **Multiple targets in one pass**: `inject` accepts `vars: ["a","b",…]` and `positions: ["10:8",…]` (positions take priority); one engine run produces all edits — the CLI form needs one process per variable.
 - **AST cache (LRU)**: key = absolute file path + hash of the sanitized compile arguments + main file mtime/size; any change rebuilds it (clang has no incremental Sema, so a modified file must be re-parsed — the same model as clangd); capacity defaults to 8 TUs, tunable via `LOGC_AST_CACHE_MAX` (0 = disabled); **memory budget `LOGC_AST_CACHE_MB` (default 2048, 0 = unlimited)** — cost is estimated from the RSS difference before and after parsing; when over budget, entries are evicted from the LRU tail, so large heavy-template projects do not lose control of memory. The index is resident as well (invalidated by the mtime+size double check). Only explored files are held; there are no background tasks.
-- **Measured** (sample.cpp, local Windows machine): cold call 0.92s → cache hit **0.026s** (~35×); on heavy-template TUs the gain scales linearly with parse time (after a hit, an 8s-class TU is down to the matcher's milliseconds).
+- **Measured** (sample.cpp, local Windows machine): cold call 0.92s → cache hit **0.026s** (~35×); on heavy-template TUs the gain scales linearly with parse time (after a hit, an 8s-class TU is down to the matcher's milliseconds). A reproducible heavy-TU benchmark, `tools/bench_parse.py` (80 synthetic template headers / 960 template classes): cold 1.77s → warm PCH 0.56s → MCP AST cache hit **0.034s**.
 - **CLI form unchanged**: without `--mcp` it is still a short-lived process (start → parse → return → exit); server mode is an explicit opt-in by the caller; if ASTUnit construction fails it automatically falls back to the ClangTool path that is exactly the same as the CLI's. Regression: `tools/e2e_mcp.py` (CI ast job, all three platforms).
 
 Integration example (MCP client configuration):
@@ -203,10 +209,10 @@ Build options:
 
 ## Testing / CI
 
-- **Unit tests** (`logcommenter_tests`): 101 cases / 2915 checks, covering type normalization and --template rendering, TextEdit, the offset index, CLI arguments (--marker/--strip/--template/--mcp), compile_commands auto-discovery, writing edits to disk (file_apply, including range deletion and overlap rejection), strip (including concatenating deletion for trailing code on the same line / IIFE depth tracking / CRLF), the inject→strip round trip (byte-for-byte restoration property test over 500 random samples), the PCH directive-level preamble and MCP protocol JSON (parsing/serialization/\u surrogate pairs/malformed rejection). There are also engine-level unit tests (`logcommenter_engine_tests`, 22 cases / 100 checks: compile-argument sanitizing / PCH path keys / resource-dir probing / single-entry db / text fallback / strip ops).
+- **Unit tests** (`logcommenter_tests`): 105 cases / 3713 checks, covering type normalization and --template rendering, TextEdit, the offset index, CLI arguments (--marker/--strip/--template/--mcp/--version), compile_commands auto-discovery, writing edits to disk (file_apply, including range deletion and overlap rejection), strip (including concatenating deletion for trailing code on the same line / IIFE depth tracking / CRLF), the inject→strip round trip (byte-for-byte restoration property test over 500 random samples), the PCH directive-level preamble and MCP protocol JSON (parsing/serialization/\u surrogate pairs/malformed rejection). There are also engine-level unit tests (`logcommenter_engine_tests`, 25 cases / 123 checks: compile-argument sanitizing / PCH path keys / resource-dir probing / single-entry db / text fallback / degradation semantics / strip ops).
 - **GitHub Actions** (`.github/workflows/ci.yml`):
   - `core` job: pure logic, zero Clang dependency, three platforms (Ubuntu/Windows/macOS), fast and always green; Linux additionally runs the **performance gate** (`tools/bench_big_cc.py`: streaming scan/cache/lookup time and peak RSS assertions on a 300MB synthetic compile_commands) and the **coverage gate** (gcovr, `src/logengine` line coverage ≥ 85, measured 91.8%);
-  - `ast` job: downloads the prebuilt static LLVM toolchain (release) + `find_package` build + E2E smoke — covering comment / inject(var) / inject(position) / the multi-line and idempotency semantics of both comment and inject, and including the on-disk check that "the source is still parseable after applying the TextEdit + re-injection is idempotent" (`tools/e2e_apply_check.py`); runs the B-group system tests on all three platforms (`tools/e2e_bgroup.py`: real operator<< probe / friend / container content printing / member-level expansion / expression-level observation / custom marker / directory batch / strip byte-restore closed loop / custom template / auto-adding the include when iostream is missing / PCH equivalence / fallback); runs MCP mode E2E on all three platforms (`tools/e2e_mcp.py`: protocol handshake / AST cache-hit speedup / multiple targets in one pass / write+strip closed loop / writing a big file with a cached AST / progress notifications / error protocol).
+  - `ast` job: downloads the prebuilt static LLVM toolchain (release) + `find_package` build + E2E smoke — covering `--version`, comment / inject(var) / inject(position) / the multi-line and idempotency semantics of both comment and inject, and including the on-disk check that "the source is still parseable after applying the TextEdit + re-injection is idempotent" (`tools/e2e_apply_check.py`); runs the B-group system tests on all three platforms (`tools/e2e_bgroup.py`: real operator<< probe / friend / container content printing / member-level expansion / expression-level observation / custom marker / directory batch / strip byte-restore closed loop / custom template / auto-adding the include when iostream is missing / PCH equivalence / fallback for missing entry, unreadable db and parse failure); runs MCP mode E2E on all three platforms (`tools/e2e_mcp.py`: protocol handshake / AST cache-hit speedup / stats tool / multiple targets in one pass / write+strip closed loop / writing a big file with a cached AST / progress notifications / session degradation / error protocol); Linux additionally runs the **`src/clang` coverage gate** (gcovr over the same build instrumented with `--coverage`, after all unit tests and E2E; threshold in `.github/workflows/ci.yml`).
 - **Toolchain build** (`.github/workflows/toolchain.yml`, manually triggered, `build_type` selectable release/debug): builds, installs and packages the static LLVM/Clang and uploads it to the `toolchain-llvm-<ver>` release asset.
 
 ## Real-project validation (skia-python / Skia)

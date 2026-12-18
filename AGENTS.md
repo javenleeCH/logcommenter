@@ -30,7 +30,15 @@
   runner 的 checkout（core.autocrlf）会把工作区整体转成 CRLF，查工作区必红）、
   `python3 tools/check_format.py --clang-format .toolchain/bin/clang-format`（全量
   `.clang-format` 检查，用工具链自带 clang-format 钉版本；`src/sample.cpp` 与
-  `tests/e2e/` 不参与——布局被 E2E 行号断言绑定）。提交前两者都要绿。
+  `tests/e2e/` 不参与——布局被 E2E 行号断言绑定）。提交前两者都要绿；提交后可用
+  `check_eol.py --index` 查暂存/提交索引。改 C++ 后先跑 clang-format -i。
+- 覆盖率门禁（仅 Linux）：core job 用 gcovr 统计 `src/logengine` 行覆盖（下限 85%，
+  实测 91.8%）；ast job Linux 在上面的 Configure 额外加 `--coverage` 编译/链接，跑完
+  单测与全部 E2E 后由 gcovr 统计 `src/clang` 行覆盖（见 ci.yml 的
+  `Coverage gate (ast engine, gcov)`；阈值是棘轮门禁，改引擎代码后不要下调）。
+- 重 TU 解析耗时基准（N8，本地/可选）：`python3 tools/bench_parse.py <logcommenter>
+  [headers=80] [per_header=12]` 生成合成重模板工程，测 cold / PCH 暖解析 / MCP 首次
+  parse / AST 缓存命中；仅作基准，不进 CI 门禁（runner 计时抖动）。
 - 性能门禁（core-only，CI core job Linux 跑）：`tools/bench_big_cc.py <logcommenter_bench> [mb]`
   生成数百 MB 合成 MSVC 风格 compile_commands，断言冷扫/缓存往返/单条定位耗时与峰值 RSS。
   `tools/gen_big_cc.py` 的文件命名约定与 `tools/bench_index.cpp` 强耦合，改一处必须同步另一处。
@@ -51,8 +59,10 @@
   **默认不常驻**；`--mcp` 是调用方显式 opt-in 的服务模式（见下），CLI 形态与进程
   生命周期不变。VSCode 插件薄壳已于 2026-12-17 移除，见"构建与测试"一节。
 - `--mcp`（MCP stdio 服务模式，省 parse+match）：JSON-RPC 2.0 按行分帧，stdout 只承载
-  协议消息（日志/计时走 stderr）；三个 tool inject/comment/strip 参数镜像 CLI，返回同一
-  TextEdit JSON；resources/list、prompts/list 应答空清单（客户端探测不报 method not
+  协议消息（日志/计时走 stderr）；四个 tool：inject/comment/strip 参数镜像 CLI，返回同一
+  TextEdit JSON；stats 无参数返回会话运行统计（cacheEntries/cacheCap/usedBytes/
+  budgetBytes/cacheHits/cacheMisses/evictions/parses/fallbacks/indexes，见
+  EngineSessionStats）；resources/list、prompts/list 应答空清单（客户端探测不报 method not
   found），initialize 带 instructions。会话常驻 compile_commands 索引 + 探查过 TU 的
   ASTUnit 缓存（LRU，默认 8，`LOGC_AST_CACHE_MAX` 可调，0=禁用）；**内存预算
   `LOGC_AST_CACHE_MB`（默认 2048，0=不限）**：成本=解析前后 RSS 差（启发式），
@@ -72,8 +82,22 @@
   （EngineSession/LRU/内存预算/runSessionEngine）；跨 TU 共享声明在
   engine_internal.h（内部头，非公共 API；跨 TU 函数一律 logc 作用域，
   匿名 namespace 只包文件内私有）。
-  回归：tools/e2e_mcp.py（CI ast job 三平台：协议/缓存命中省时/多目标/write+strip
-  闭环/错误协议）。改会话路径后必跑 e2e_mcp + e2e_apply_check + e2e_bgroup。
+  回归：tools/e2e_mcp.py（CI ast job 三平台：协议/缓存命中省时/stats/多目标/write+strip
+  闭环/降级/错误协议）。改会话路径后必跑 e2e_mcp + e2e_apply_check + e2e_bgroup。
+- **版本源**：`CMakeLists.txt` 的 `project(VERSION x.y.z)` 是唯一版本源；`logcommenter
+  --version` 打印 `logcommenter <version>`（main.cpp 的 LOGCOMMENTER_VERSION，由
+  logcommenter 可执行 target 的编译定义传入），MCP `serverInfo.version` 同源
+  （`mcp_server.cpp` 的 kServerVersion = LOGCOMMENTER_VERSION）。发版先 bump
+  project(VERSION)，再打 tag；`--version` 单独使用退出 0，优先于其他动作。
+- **P5 编译环境失败降级**（规划 §6.1，CLI 与会话同一语义）：`compile_commands.json`
+  不可读/损坏（`prepareEngine` 的 idx.build 失败）、临时单条 db 创建/加载失败、
+  clang 解析失败（`runToolOnDb` rc != 0，含参数过期/缺头文件/语法错误）都不再中断——
+  `degradeToTemplate(args, edits, err, warn, reason)` 清空残留 edits、走
+  `fallbackMulti` 模板日志（inject 地址形式 / comment 文本 `// `），成功时清 err、
+  把 `reason + "；已降级为模板日志（未做 AST 解析）"` 写 warn（CLI stderr / MCP
+  warning content 项），返回 true（CLI 退出 0）；降级自身失败（目标不存在/源码不可读）
+  返回 false 并保留 `reason` 与失败原因。改降级语义后必跑 bgroup I/I2/I3 与
+  e2e_mcp P10 + test_engine 的 degrade 用例。
 - CLI 默认只输出 1-based JSON TextEdit、不回写文件；落地与否由调用方 applyEdit 决定。
   显式传 --write 时 CLI 才直接改写目标文件（含跨文件 friend 头文件），语义与
   applyEdit 完全一致（1-based UTF-8 字节列、插入在 (line,col) 字符之前、start<end
@@ -214,8 +238,9 @@
   排队超过约 15 分钟会被 GitHub 取消（`core (macos-latest)` 多次被 cancel，ast 也常排
   10 分钟）；core 换 Intel 后不跟 ast 争 arm64 池，两作业都能立即拿到 runner。
 - ci.yml E2E 冒烟的位置不再写死行号：`tools/e2e_locate.py <file> <ident> decl|ref`
-  按 token 定位 `line:col`（e2e_mcp P4 同用）；`tests/e2e/` fixture 的行号仍被
-  e2e_bgroup 断言绑定（如 `--position 11:1`），改 fixture 布局要同步脚本。
+  按 token 定位 `line:col`（e2e_mcp P4 同用）；B 组 G 场景也已改用
+  `e2e_locate.find_text` 定位（noise_sample 的 `uint32_t imageCount = 42` 声明 token、
+  friend_sample 的 `Gadget g;` 行），改 fixture 布局不再使 E2E 误红（N6/E7 关闭）。
 - release 打包从预编译工具链 `.toolchain/lib/clang/*/include` 复制资源头（含 tablegen 产物，完整）。
 
 ## 分发（scoop / release）

@@ -134,7 +134,7 @@ def main():
         fail("ping after initialized notification")
     tools = c.request("tools/list")["result"]["tools"]
     names = {t["name"] for t in tools}
-    if names != {"inject", "comment", "strip"}:
+    if names != {"inject", "comment", "strip", "stats"}:
         fail("tools/list: %s" % names)
     for t in tools:
         if "inputSchema" not in t:
@@ -170,6 +170,19 @@ def main():
         # 以 ast-cache-hit 标记为准，上面已断言）
         fail("cache hit not faster: cold %.3fs vs hit %.3fs" % (t1, t2))
     print("P2 ast-cache-hit OK (cold %.3fs -> hit %.3fs)" % (t1, t2))
+
+    # P2b 会话统计（stats 工具）：缓存占用/命中/解析次数可观测
+    st = json.loads(c.call_tool("stats", {})["result"]["content"][0]["text"])
+    for k in ("cacheEntries", "cacheCap", "usedBytes", "budgetBytes",
+              "cacheHits", "cacheMisses", "evictions", "parses", "fallbacks",
+              "indexes"):
+        if k not in st:
+            fail("stats missing %s: %s" % (k, st))
+    if st["cacheEntries"] < 1 or st["cacheHits"] < 1 or st["parses"] < 1:
+        fail("stats should reflect cached AST + hit + parse: %s" % st)
+    if st["budgetBytes"] <= 0 or st["cacheCap"] < 1:
+        fail("stats budget/cap unexpected: %s" % st)
+    print("P2b stats OK (%s)" % json.dumps(st, sort_keys=True))
 
     # P3 多变量单趟：total/cfg/name 三个目标一次引擎执行全部产出
     # （复用 P2 的缓存 AST 时走 ast-cache-hit，同样只跑一趟 matcher）
@@ -337,6 +350,52 @@ def main():
     if any(n.get("params", {}).get("progressToken") != "p9" for n in prog):
         fail("progress token mismatch: %s" % prog)
     print("P9 progress notifications OK (%d)" % len(prog))
+
+    # P10 P5 降级：会话路径下 compile_commands 不可读 / 解析失败同样不报错，
+    #     返回模板日志 + warning（与 CLI 同一降级语义）。
+    bad_db_resp = c.call_tool("inject", {
+        "file": src,
+        "compile_commands": os.path.join(tempfile.gettempdir(),
+                                         "logc_mcp_missing_cc.json"),
+        "var": "total"})
+    if bad_db_resp.get("result", {}).get("isError"):
+        fail("unreadable db must degrade in MCP, got isError: %s" % bad_db_resp)
+    contents = bad_db_resp["result"]["content"]
+    warns = [x["text"] for x in contents if x["text"].startswith("warning: ")]
+    if not warns or "降级" not in warns[0]:
+        fail("unreadable db degrade missing warning: %s" % contents)
+    dt = json.loads(contents[0]["text"])
+    if "[obs] total" not in json.dumps(dt) or "(ptr)" not in json.dumps(dt):
+        fail("unreadable db degraded edits wrong: %s" % dt)
+    bad = tempfile.mkdtemp(prefix="logc_mcp_parsefail_")
+    try:
+        bad_src = os.path.join(bad, "parse_fail.cpp")
+        with open(bad_src, "w", encoding="utf-8", newline="") as f:
+            f.write("#include <iostream>\n"
+                    "int main() {\n"
+                    "  int total = 42;\n"
+                    "  this is not valid c++ ;;;\n"
+                    "  return total;\n"
+                    "}\n")
+        bad_cc = os.path.join(bad, "compile_commands.json")
+        json.dump([{"file": bad_src, "directory": bad,
+                    "command": "clang++ -std=c++17 -fsyntax-only %s" % bad_src}],
+                  open(bad_cc, "w", encoding="utf-8"))
+        resp = c.call_tool("inject", {"file": bad_src,
+                                      "compile_commands": bad_cc,
+                                      "var": "total"})
+        if resp.get("result", {}).get("isError"):
+            fail("parse failure must degrade in MCP, got isError: %s" % resp)
+        contents = resp["result"]["content"]
+        warns = [x["text"] for x in contents if x["text"].startswith("warning: ")]
+        if not warns or "降级" not in warns[0]:
+            fail("parse failure degrade missing warning: %s" % contents)
+        dt = json.loads(contents[0]["text"])
+        if "[obs] total" not in json.dumps(dt) or "(ptr)" not in json.dumps(dt):
+            fail("parse failure degraded edits wrong: %s" % dt)
+    finally:
+        shutil.rmtree(bad, ignore_errors=True)
+    print("P10 degrade (unreadable db / parse failure) OK")
 
     # P7 错误协议
     r = c.call_tool("inject", {"compile_commands": cc})

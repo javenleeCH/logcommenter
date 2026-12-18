@@ -1,5 +1,19 @@
 # logcommenter 规划 vs 现状差距分析
 
+> **2026-12-18 状态更新（v0.6.0）**：本轮关闭 **P5**（`compile_commands.json` 不可读/损坏、
+> 临时单条 db 创建/加载失败、clang 解析失败 → 清空残留 edits、降级模板日志 + warning，
+> CLI 退出 0 / MCP 非 isError；降级失败仍报错。回归：bgroup I/I2/I3、e2e_mcp P10、
+> test_engine degrade 用例）、**N1**（`CompileIndex` 改排序紧凑记录 + 字符串池：
+> 100MB 基准峰值 RSS 151.6→54.5MB、300MB 437→156MB，lookup 仍 0.043ms）、**E7**
+> （B 组 G 场景残留硬编码行号改用 `e2e_locate.find_text`）。**N8 部分改善**：新增可复现
+> 基准 `tools/bench_parse.py`（合成 80 头/960 模板类：cold 1.77s、PCH 暖 0.56s、MCP
+> AST 命中 0.034s），真实重工程冷解析仍超 1–2s NFR。另新增 `--version`、MCP `stats`
+> 工具、`src/clang` Linux ast 覆盖率统计（阈值见 ci.yml）。**N4 已修**（字符串启发式类型
+> 判定已删）、**N5 部分修**（旧注释随本轮改动校正）、**N9 已修**（inject schema 不再
+> 暴露 marker）。仍开放：N8（冷解析 NFR）、`src/clang` 覆盖率水位低于 core、clang 无
+> 增量 Sema（模型限制）。以下 2026-12-14 快照明细保留作历史，请以上述状态与本轮
+> [SCORECARD.md](SCORECARD.md) 为准。
+
 > **2026-12-17 更新**：VSCode 插件与 MCP registry 上架文件（`vscode/`、`publish-npm.yml`、`publish-vsmp.yml`、`server.json`、`docs/MCP_REGISTRY.md`）已移除；与插件相关的条目（E3、E6、N2、N7 等）随插件移除而不再适用。下表为 2026-12-14 快照，此后变化：**P9 已关闭**（friend 注入行带 `// [obs-friend]`，`--strip` 可整行撤销并字节级还原）；**N6 已关闭**（逐位置整行兜底，`Collector::posHits`）；**P7 已落地**（重 TU 提示，仅 stderr 是终端时打印）；**E5 已关闭**（release 矩阵含 macOS arm64）；**E4 已随 README 更新**。仍开放：P5（db 不可读/解析失败不降级）、N1（索引内存峰值）、N8（重 TU 冷解析 2.9s）、E7（部分 fixture 行号耦合）。
 
 > **说明**：本文为 2026-11 历史快照（文末“历史快照”一节为原文，未改动，其中多数条目已修复）；下方“现状复核”为 2026-12-14 的复核结果，“本次复核新发现的差距”为本次复核新增的问题。阅读时请以这两节为准。

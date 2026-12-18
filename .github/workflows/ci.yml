@@ -119,11 +119,18 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1.13.0
 
       # CMAKE_BUILD_TYPE 由 preset 固定为 Release；LLVM_DIR/Clang_DIR 指向预编译工具链
+      # Linux 额外开启 --coverage：同一构建产物同时服务 E2E 与 src/clang 覆盖率统计
+      # （避免二次全量编译）；Windows / macOS 不插桩。
       - name: Configure (full, preset)
         run: |
+          EXTRA=()
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            EXTRA=(-DCMAKE_CXX_FLAGS=--coverage -DCMAKE_EXE_LINKER_FLAGS=--coverage)
+          fi
           cmake --preset ${{ matrix.preset }} \
             -DLLVM_DIR="${{ github.workspace }}/.toolchain/lib/cmake/llvm" \
-            -DClang_DIR="${{ github.workspace }}/.toolchain/lib/cmake/clang"
+            -DClang_DIR="${{ github.workspace }}/.toolchain/lib/cmake/clang" \
+            "${EXTRA[@]}"
         shell: bash
 
       - name: Build full tool
@@ -161,6 +168,12 @@ jobs:
           done
           if [ -z "$copied" ]; then echo "missing clang resource headers in toolchain" >&2; exit 1; fi
           export LOGCOMMENTER_DEBUG=1
+          # --version：CMake project(VERSION) 是唯一版本源（MCP serverInfo 同源）
+          VER=$("$EXE" --version)
+          echo "$VER"
+          echo "$VER" | grep -Eq '^logcommenter [0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "FAIL: --version output invalid: $VER" >&2; exit 1; }
+          echo "E2E version OK"
           # 内容检查必须是真门禁：grep 失败即退出（`grep && echo` 短路时 set -e
           # 不会退出，等于没检查）。
           check() { grep -Fq "$1" "$2" || { echo "FAIL: expected $1 in $2" >&2; cat "$2" >&2; exit 1; }; }
@@ -220,4 +233,16 @@ jobs:
           BD="${{ matrix.build_dir }}"
           python3 tools/e2e_mcp.py "$BD/${{ matrix.exe }}" \
             src/sample.cpp "$BD/compile_commands.json"
+        shell: bash
+
+      # 引擎层覆盖率（仅 Linux）：GCC --coverage 已在上面的 Configure 打开。
+      # 统计 src/clang 行覆盖（engine 单测 + CLI E2E/B 组/MCP 全量跑完后累积）。
+      # 下限是棘轮门槛（防止回落），覆盖提升后同步上调。
+      - name: Coverage gate (ast engine, gcov)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv /tmp/covast-venv
+          /tmp/covast-venv/bin/pip install --quiet gcovr
+          /tmp/covast-venv/bin/gcovr --root . --filter src/clang \
+            --print-summary --fail-under-line 50
         shell: bash

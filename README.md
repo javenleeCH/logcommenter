@@ -28,13 +28,14 @@
       [--marker <str>]
   logcommenter --strip --file <path|dir>
   logcommenter --mcp
+  logcommenter --version
 
 选项:
   --inject / --comment        动作：注入观测日志 / 注释标记日志
   --strip                     动作：整行移除观测日志（按 "[obs] 标记约定，
                               纯文本、无需 compile_commands；支持目录）
   --mcp                       stdio JSON-RPC 服务模式（MCP）：inject/comment/
-                              strip 三个 tool，索引常驻 + 探查过的 TU AST
+                              strip/stats 四个 tool，索引常驻 + 探查过的 TU AST
                               缓存（LRU），多目标单趟解析；CLI 用法不变
   --file PATH                 待处理源文件；--comment/--strip 时可为目录（递归批量，
                               无 compile_commands 条目的文件走文本降级）
@@ -54,10 +55,14 @@
                               friend 头文件）；stdout 仍输出 JSON 便于
                               校验，写失败时退出码 1
   --compile-commands PATH     compile_commands.json 路径（省略则自 --file 目录向上探测）
+  --version                   打印版本后退出（版本来自 CMake project(VERSION)，
+                              MCP serverInfo 同源）
   --help                      帮助
 ```
 
 `--compile-commands` 可省略：自 `--file` 所在目录逐级向上探测 `compile_commands.json`（就近优先；探测不到则报错退出）。
+
+**容错降级（规划 §6.1）**：`compile_commands.json` 不可读/损坏、clang 解析失败（参数过期、缺头文件、语法错误等）**不再中断操作**——降级为模板日志（`--inject` 输出地址形式 `[obs] var (ptr)=...`；`--comment` 按文本给标记行加 `// `），stderr（MCP 为 warning 内容项）给出原因与"已降级"提示，退出码 0。降级自身失败（目标不存在、源码不可读）仍报错。兼容期变化：此前这些情况退出 1。
 
 `--inject` 用 **`--var`（按名字）** 或 **`--position`（按光标位置）** 二选一定位。输出示例：
 
@@ -96,7 +101,7 @@ src/
 │   ├── engine_session.cpp  # MCP 会话：索引常驻 + ASTUnit LRU 缓存（内存预算）
 │   ├── engine_internal.h   # 引擎层内部共享声明（非公共 API）
 │   ├── ops.*               # 文件/目录级操作（comment 批量 / strip），CLI 与 MCP 共用
-│   ├── mcp_server.*        # MCP stdio 服务（JSON-RPC 2.0，三个 tool）
+│   ├── mcp_server.*        # MCP stdio 服务（JSON-RPC 2.0，inject/comment/strip/stats 四个 tool）
 │   └── type_format.*       # AST 类型分类 → 观测表达式（容器内容打印）
 ├── main.cpp                # CLI 入口（--mcp 转服务模式）
 └── sample.cpp              # E2E 样例（含 pengtest 日志 + 对象/基本类型变量）
@@ -110,7 +115,7 @@ src/
 - 查询时按索引 `seek + read` **单条**编译参数，归一化路径匹配走预建查找表（O(log n)，不逐条线性归一）；
 - `.logc-idx` 带 mtime+size 双检失效：`compile_commands.json` 未变则跳过重扫。
 
-**性能门禁**（CI core job，`tools/bench_big_cc.py`）：合成 300MB / 50 万条 MSVC 风格条目，断言冷扫、缓存往返、单条定位耗时与峰值 RSS 上限。实测（Windows 本机）：冷扫 1.4s、缓存加载 0.9s、单条定位 0.08ms、峰值 RSS 410MB。
+**性能门禁**（CI core job，`tools/bench_big_cc.py`）：合成 300MB / 50 万条 MSVC 风格条目，断言冷扫、缓存往返、单条定位耗时与峰值 RSS 上限。实测（Windows 本机，v0.6.0 紧凑索引）：100MB/17 万条 build 0.44s、save 0.20s、load 0.23s、单条定位 0.043ms、峰值 RSS **54MB**；300MB/50 万条 build 1.31s、save 0.58s、load 0.70s、单条定位 0.043ms、峰值 RSS **156MB**（优化前 437MB，-64%）。
 
 ### 重模板头 PCH 加速
 
@@ -132,12 +137,16 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
 进程常驻、探查过的 TU 的 AST 保活在内存里，后续调用**只重跑 matcher**，parse 直接跳过。
 
 - **协议**：MCP stdio 传输（JSON-RPC 2.0，按行分帧），`initialize` / `tools/list` /
-  `tools/call` / `ping`；stdout 只承载协议消息，日志/计时走 stderr。三个 tool：
-  `inject` / `comment` / `strip`，参数镜像 CLI（`file`、`compile_commands`、`marker`、
+  `tools/call` / `ping`；stdout 只承载协议消息，日志/计时走 stderr。四个 tool：
+  `inject` / `comment` / `strip` / `stats`，前三个参数镜像 CLI（`file`、`compile_commands`、`marker`、
   `template`、`friend`、`write`…；`compile_commands` 可省略，同 CLI 自动探测），
   返回同一种 1-based TextEdit JSON。`tools/call` 带 `params._meta.progressToken` 时，
   执行期间立即发一条、之后每秒发一条 `notifications/progress`（重 TU 冷解析可达
-  数秒）；未给 token 则一条都不发。
+  数秒）；未给 token 则一条都不发。`stats` 无参数，返回会话运行统计：AST 缓存条数 /
+  上限 / 估算成本 / 内存预算、命中 / 未命中、驱逐、成功 parse、降级次数、常驻索引数
+  （用于重模板工程调优 `LOGC_AST_CACHE_MB` / 排查缓存未命中）。
+- **降级**：会话中 `compile_commands` 不可读 / 损坏、解析失败时同样降级为模板日志
+  （`warning: ...已降级...` + TextEdit JSON），不返回 `isError`。
 - **多目标单趟**：`inject` 支持 `vars: ["a","b",…]` 与 `positions: ["10:8",…]`
   （positions 优先），一次引擎执行产出全部 edit——CLI 形态每个变量要起一次进程。
 - **AST 缓存（LRU）**：键 = 文件绝对路径 + 清洗后编译参数哈希 + 主文件 mtime/size，
@@ -148,6 +157,8 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
   （mtime+size 双检失效）。只持有探查过的文件，不做后台任务。
 - **实测**（sample.cpp，Windows 本机）：冷调用 0.92s → 缓存命中 **0.026s**（~35×）；
   重模板 TU 上收益随 parse 耗时线性放大（8s 级 TU 命中后只剩 matcher 的毫秒级）。
+  可复现的重 TU 基准 `tools/bench_parse.py`（80 个合成模板头 / 960 个模板类）：冷解析
+  1.77s → PCH 暖解析 0.56s → MCP AST 缓存命中 **0.034s**。
 - **CLI 形态不变**：不传 `--mcp` 仍是短生命周期进程（起→解析→返回→退出），
   服务模式是调用方显式 opt-in；ASTUnit 构建失败自动回退与 CLI 完全一致的
   ClangTool 路径。回归：`tools/e2e_mcp.py`（CI ast job 三平台）。
@@ -211,10 +222,10 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：101 cases / 2915 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除与重叠拒绝）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。另有引擎层单测（`logcommenter_engine_tests`，22 cases / 100 checks：编译参数清洗 / PCH 路径键 / resource-dir 探测 / 单条 db / 文本降级 / strip ops）。
+- **单测**（`logcommenter_tests`）：105 cases / 3713 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp/--version）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除与重叠拒绝）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。另有引擎层单测（`logcommenter_engine_tests`，25 cases / 123 checks：编译参数清洗 / PCH 路径键 / resource-dir 探测 / 单条 db / 文本降级 / 降级语义 / strip ops）。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）与**覆盖率门禁**（gcovr，`src/logengine` 行覆盖 ≥ 85，实测 91.8%）；
-  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；三平台跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 成员级展开 / 表达式级观测 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级）；三平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / 多目标单趟 / write+strip 闭环 / 大文件缓存 AST 落盘 / 进度通知 / 错误协议）。
+  - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 `--version`、comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；三平台跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 成员级展开 / 表达式级观测 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级（条目缺失、db 不可读、解析失败））；三平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / stats 统计 / 多目标单趟 / write+strip 闭环 / 大文件缓存 AST 落盘 / 进度通知 / 会话降级 / 错误协议）；Linux 额外跑 **`src/clang` 覆盖率门禁**（gcovr，同一构建以 `--coverage` 插桩，跑完全部单测与 E2E 后统计行覆盖；阈值见 `.github/workflows/ci.yml`）。
 - **工具链构建**（`.github/workflows/toolchain.yml`，手动触发，`build_type` 可选 release/debug）：把静态 LLVM/Clang 构建安装并打包，上传到 `toolchain-llvm-<ver>` release asset。
 
 ## 真实工程验证（skia-python / Skia）

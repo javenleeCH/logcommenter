@@ -3,6 +3,8 @@
 // matcher（matchAndFinalize），ASTUnit 构建失败回退 ClangTool 路径。
 #include "engine_internal.h"
 
+#include "engine_clang.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,6 +97,12 @@ struct EngineSession {
   // 一个（刚解析的 TU 不能立刻丢）。
   size_t budgetBytes = 2048ull * 1024 * 1024;
   size_t usedBytes = 0;
+  // 运行统计（engineSessionStats / MCP stats 工具）
+  size_t cacheHits = 0;
+  size_t cacheMisses = 0;
+  size_t evictions = 0;
+  size_t parses = 0;
+  size_t fallbacks = 0;
 };
 
 EngineSession *createEngineSession() {
@@ -110,6 +118,22 @@ EngineSession *createEngineSession() {
   return s;
 }
 void destroyEngineSession(EngineSession *s) { delete s; }
+
+EngineSessionStats engineSessionStats(const EngineSession *s) {
+  EngineSessionStats st;
+  if (!s) return st;
+  st.cacheEntries = s->lru.size();
+  st.cacheCap = s->cap;
+  st.usedBytes = s->usedBytes;
+  st.budgetBytes = s->budgetBytes;
+  st.cacheHits = s->cacheHits;
+  st.cacheMisses = s->cacheMisses;
+  st.evictions = s->evictions;
+  st.parses = s->parses;
+  st.fallbacks = s->fallbacks;
+  st.indexes = s->indexes.size();
+  return st;
+}
 
 bool runSessionEngine(EngineSession &S, const CliArgs &args,
                       const std::string &compileJson,
@@ -131,6 +155,7 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
     return false;
   }
   if (!prep.found) {
+    ++S.fallbacks;
     bool ok = fallbackMulti(args, edits, err);
     tm.total();
     g_timer = nullptr;
@@ -171,11 +196,13 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
       } else {
         S.usedBytes -= it->costBytes;
         S.lru.erase(it);
+        ++S.evictions;
       }
       break;
     }
   }
   if (hit) {
+    ++S.cacheHits;
     matchAndFinalize(hit->unit->getASTContext(), hit->unit->getSourceManager(),
                      args, edits, err);
     tm.mark("ast-cache-hit");
@@ -183,6 +210,7 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
     g_timer = nullptr;
     return true;
   }
+  ++S.cacheMisses;
   // 未命中：ASTUnit 保活解析（createInvocation 与 ClangTool 同一驱动管线）。
   auto buildUnit = [&](bool withPch,
                        IntrusiveRefCntPtr<DiagnosticsEngine> *diagsOut)
@@ -246,6 +274,7 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
     }
   }
   if (unit) {
+    ++S.parses;
     // 成本 = 解析前后 RSS 差（启发式）；超条数/内存预算从 LRU 尾驱逐，
     // 至少保留当前一个（刚解析的 TU 不能立刻丢）。
     size_t rss1 = processRssBytes();
@@ -260,6 +289,7 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
               S.lru.size() > 1)) {
         S.usedBytes -= S.lru.back().costBytes;
         S.lru.pop_back();
+        ++S.evictions;
       }
       cached = &S.lru.front();
     }
@@ -285,10 +315,16 @@ bool runSessionEngine(EngineSession &S, const CliArgs &args,
   tm.mark("teardown");
   tm.total();
   g_timer = nullptr;
-  if (rc != 0 && err && err->empty()) {
-    *err = "clang tool failed with code " + std::to_string(rc);
+  if (rc != 0) {
+    // 与 CLI 同一降级语义：解析失败（参数过期/缺头文件等）不中断操作，
+    // 降级模板日志并把原因作为 warning 带回调用方。
+    ++S.fallbacks;
+    std::string reason = "clang parse failed";
+    if (err && !err->empty()) reason += ": " + *err;
+    else reason += " with code " + std::to_string(rc);
+    return degradeToTemplate(args, edits, err, warn, reason);
   }
-  return rc == 0;
+  return true;
 }
 
 }  // namespace logc

@@ -49,6 +49,7 @@ static void usage(const char *prog) {
       "                            校验，写失败时退出码 1\n"
       "  --compile-commands PATH  compile_commands.json 路径（省略则自 --file\n"
       "                            所在目录逐级向上探测）\n"
+      "  --version                打印版本后退出\n"
       "  --help                   帮助\n",
       prog, prog, prog, prog);
 }
@@ -62,6 +63,12 @@ static int emitOps(const OpsResult &r) {
 
 int main(int argc, const char **argv) {
   CliArgs a = parseArgs(argc, argv);
+  // 与 MCP serverInfo 同源（CMake project(VERSION) → LOGCOMMENTER_VERSION）。
+  // 放在最前：--version 单独使用即打印版本退出 0，不要求同时给动作/文件。
+  if (a.version) {
+    std::printf("logcommenter %s\n", LOGCOMMENTER_VERSION);
+    return 0;
+  }
   // MCP 服务模式：stdio JSON-RPC 循环（索引常驻 + AST 缓存）。
   if (a.mcp) return runMcpServer(argv[0]);
   // 内部路径：PCH 缓存构建（由引擎后台 detach 自调用）

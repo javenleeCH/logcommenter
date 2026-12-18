@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.21)
 # LLVMConfig.cmake 的 FindLibEdit 会 check_include_file("histedit.h")，而
 # check_include_file 只对已启用的语言可用（只启用 CXX 时在 macOS 上直接报错）。
 # 工程本身没有 C 源文件。
-project(logcommenter VERSION 0.5.0 LANGUAGES C CXX)
+project(logcommenter VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -95,6 +95,9 @@ if(LOGCOMMENTER_BUILD_AST)
 
   add_executable(logcommenter src/main.cpp)
   target_link_libraries(logcommenter PRIVATE logcommenter_engine logcommenter_core)
+  # --version 与 MCP serverInfo 共用同一版本源（CMake project(VERSION)）
+  target_compile_definitions(logcommenter PRIVATE
+    LOGCOMMENTER_VERSION="${PROJECT_VERSION}")
 
   # ---- 4. 引擎层单测（需 AST 构建）：不起 clang 解析的纯逻辑与降级路径 ----
   add_executable(logcommenter_engine_tests

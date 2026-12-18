@@ -18,6 +18,22 @@ struct EngineSession;
 EngineSession *createEngineSession();
 void destroyEngineSession(EngineSession *s);
 
+// 会话运行统计（MCP stats 工具 / 调优可观测性）：缓存占用与预算、命中/未命中、
+// 逐出次数、成功 parse 次数、降级次数、常驻索引数。只读快照；session 为空返回零值。
+struct EngineSessionStats {
+  size_t cacheEntries = 0;  // 当前 LRU 中缓存的 AST 数
+  size_t cacheCap = 0;      // 条数上限（LOGC_AST_CACHE_MAX）
+  size_t usedBytes = 0;     // 缓存 AST 估算成本合计（解析前后 RSS 差之和）
+  size_t budgetBytes = 0;   // 内存预算（LOGC_AST_CACHE_MB，0 = 不限）
+  size_t cacheHits = 0;     // 命中缓存只重跑 matcher 的次数
+  size_t cacheMisses = 0;   // 未命中（需要 parse / 回退）的次数
+  size_t evictions = 0;     // 因超条数/预算/键失效被驱逐的 AST 数
+  size_t parses = 0;        // 成功构建 ASTUnit 的次数
+  size_t fallbacks = 0;     // 文本模板降级次数（含条目缺失/解析失败）
+  size_t indexes = 0;       // 常驻 compile_commands 索引数
+};
+EngineSessionStats engineSessionStats(const EngineSession *s);
+
 // 构建 --file 的 PCH 缓存（<compileJson>.logc-pch/）：由 runClangEngine 在缓存
 // 缺失时 detach 自调用（--logc-internal-pch 隐藏旗标），也可显式调用预热。
 // 成功返回 true；err 承载失败原因。

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "clang/Basic/Version.h"
+#include "clang/engine_clang.h"
 #include "clang/engine_internal.h"
 #include "clang/ops.h"
 #include "logengine/text_edit.h"
@@ -395,6 +396,77 @@ TEST_CASE(engine_fallback_comment_text) {
   EXPECT_EQ(edits[0].start.line, 2);
   EXPECT_EQ(edits[0].start.col, 1);
   EXPECT_EQ_STR(edits[0].text, "// ");
+}
+
+// ---- 编译环境失败 → 模板降级（P5 / 规划 §6.1）----
+
+TEST_CASE(engine_degrade_to_template_inject) {
+  TempDir t("degrade_var");
+  fs::path p = t.file("a.cpp", kFallbackSrc);
+  CliArgs a = injectArgs(p.string());
+  a.var = "total";
+  a.vars = {"total"};
+  // 模拟解析失败前已写入的残留 edits 与错误：降级必须清空并产出模板日志
+  std::vector<TextEdit> edits(1);
+  edits[0].text = "stale";
+  std::string err = "clang parse failed with code 1";
+  std::string warn;
+  EXPECT_TRUE(
+      degradeToTemplate(a, &edits, &err, &warn, "clang parse failed: boom"));
+  EXPECT_EQ(edits.size(), 1u);
+  EXPECT_TRUE(edits[0].text != "stale");
+  EXPECT_EQ(edits[0].start.line, 2);
+  EXPECT_CONTAINS(edits[0].text, "[obs] total (ptr)=");
+  EXPECT_TRUE(err.empty());
+  EXPECT_CONTAINS(warn, "clang parse failed: boom");
+  EXPECT_CONTAINS(warn, "降级");
+}
+
+TEST_CASE(engine_degrade_comment_and_failure) {
+  TempDir t("degrade_cmt");
+  fs::path p = t.file(
+      "a.cpp", "int main() {\n  std::cout << \"pengtest\" << std::endl;\n}\n");
+  CliArgs a;
+  a.action = Action::kComment;
+  a.file = p.string();
+  std::vector<TextEdit> edits;
+  std::string err = "old";
+  std::string warn;
+  EXPECT_TRUE(degradeToTemplate(a, &edits, &err, &warn, "parse failed"));
+  EXPECT_EQ(edits.size(), 1u);
+  EXPECT_EQ_STR(edits[0].text, "// ");
+  EXPECT_TRUE(err.empty());
+  EXPECT_CONTAINS(warn, "降级");
+  // 降级本身也失败（目标不存在 / 源码不可读）：返回 false 并保留原因
+  CliArgs bad = injectArgs(p.string());
+  bad.var = "zzz";
+  bad.vars = {"zzz"};
+  edits.assign(1, TextEdit{});
+  err.clear();
+  warn.clear();
+  EXPECT_FALSE(degradeToTemplate(bad, &edits, &err, &warn, "parse failed"));
+  EXPECT_CONTAINS(err, "parse failed");
+  EXPECT_CONTAINS(err, "no matching target found");
+  EXPECT_TRUE(edits.empty());
+}
+
+TEST_CASE(engine_unreadable_db_degrades) {
+  // P5：--compile-commands 指向不存在的 db 时不再失败退出，降级模板日志
+  TempDir t("degrade_db");
+  fs::path p = t.file("a.cpp", kFallbackSrc);
+  CliArgs a = injectArgs(p.string());
+  a.var = "total";
+  a.vars = {"total"};
+  std::vector<TextEdit> edits;
+  std::string err, warn;
+  bool ok = runClangEngine(a, (t.root / "no_such_cc.json").string(),
+                           "logcommenter", &edits, &err, &warn, nullptr);
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(edits.size(), 1u);
+  EXPECT_CONTAINS(edits[0].text, "[obs] total (ptr)=");
+  EXPECT_TRUE(err.empty());
+  EXPECT_CONTAINS(warn, "compile_commands unavailable");
+  EXPECT_CONTAINS(warn, "降级");
 }
 
 // ---- strip ops（目录批量 / 幂等 / write 落盘）----
