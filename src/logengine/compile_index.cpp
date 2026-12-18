@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -20,17 +22,6 @@
 namespace logc {
 
 namespace {
-
-// 从 JSON 字节流中定位所有 compile_commands 条目，返回条目区间、file 路径，
-// 以及 "directory" 值内容在原文中的区间（未反转义，按需读取）。
-struct FileEntry {
-  size_t start;  // 条目 '{'
-  size_t end;    // 条目 '}'
-  std::string path;
-  size_t dirOff = 0;
-  size_t dirLen = 0;
-  std::string dir;  // directory 值（反转义）：相对 file 预计算绝对键用
-};
 
 // 流式扫描 compile_commands.json：分块读取，内存占用 = 固定缓冲区 + 当前
 // 条目的 file 路径/键（与文件大小无关）。规划 §3.2 要求“一次性流式扫描 1GB，
@@ -49,10 +40,108 @@ struct FileEntry {
 // 键识别：字符串外记录最近一个非空白字符 prevSig；在条目层（depth==1）：
 //   '{' 或 ',' 之后的字符串是键；':' 之后的字符串是值。
 // 值只捕获 "file"（路径，需反转义）与 "directory"（只记原文偏移，按需读取）。
+//
+// N1：条目结束时不进中间 vector<FileEntry>，而是直接写入 CompileIndex 的
+// 紧凑存储（pool_ 字符串池 + 定长 Rec 数组），条目里的多条堆字符串随之消除。
 constexpr size_t kChunkBytes = 256 * 1024;
 
-bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
-                 std::string *err) {
+// 归一键表 NormRef.off 的最高位：1 = 指向 pool_（原始键 / absKey 零拷贝），
+// 0 = 指向 normPool_。路径字节远小于 2^63，不会与偏移冲突。
+constexpr uint64_t kFromPoolBit = uint64_t{1} << 63;
+
+// 把一段字节追加进字符串池并回填偏移/长度。偏移是 uint64，池总长不受限；
+// 单段长度受 uint32 字段宽度限制（单条路径不可能到 4GiB）。
+bool appendPool(std::string *pool, std::string_view s, uint64_t *off,
+                uint32_t *len) {
+  if (s.size() > std::numeric_limits<uint32_t>::max()) return false;
+  *off = static_cast<uint64_t>(pool->size());
+  *len = static_cast<uint32_t>(s.size());
+  if (!s.empty()) pool->append(s.data(), s.size());
+  return true;
+}
+
+// 把路径分隔符统一为 '/'，便于跨平台比较：
+// Windows 上 _fullpath 返回反斜杠，而 compile_commands.json 常为正斜杠，
+// 归一后两者才能精确比较。
+std::string normalizeSlashes(std::string p) {
+  for (auto &c : p) {
+    if (c == '\\') c = '/';
+  }
+  return p;
+}
+
+// 比较专用规范化：先统一斜杠；Windows 盘符与路径段一并转小写（NTFS 不区分大小写）。
+// 背景：VSCode 的 document.uri.fsPath 返回小写盘符（d:\...），而 compile_commands 条目
+// 常存大写盘符（D:/...）；GetFullPathName/_fullpath 保留输入盘符原始大小写，不折叠，
+// 只统一斜杠后字符串比较仍不等，导致插件路径失配（命令行传相对路径走绝对化兜底才命中）。
+std::string normalizeCompare(std::string p) {
+  p = normalizeSlashes(std::move(p));
+#ifdef _WIN32
+  for (auto &c : p) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+#endif
+  return p;
+}
+
+// 把路径解析为绝对路径（基于当前工作目录），失败返回空串。
+// 用于把用户传入的相对路径与 compile_commands 中的绝对路径对齐。
+// 返回前归一为 '/' 分隔符。
+std::string absolutePath(const std::string &p) {
+  std::string out;
+#ifdef _WIN32
+  char buf[_MAX_PATH];
+  if (_fullpath(buf, p.c_str(), _MAX_PATH)) out = buf;
+#else
+  char buf[PATH_MAX];
+  if (realpath(p.c_str(), buf)) out = buf;
+#endif
+  return normalizeSlashes(out);
+}
+
+// 判断路径是否绝对：Unix 以 '/' 开头；Windows 还认盘符 'X:'。
+bool isAbsolutePath(std::string_view p) {
+  if (!p.empty() && (p[0] == '/' || p[0] == '\\')) return true;
+#ifdef _WIN32
+  if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) &&
+      p[1] == ':')
+    return true;
+#endif
+  return false;
+}
+
+// 拼接 directory 与相对 file（补一个分隔符）。
+std::string joinPath(std::string_view dir, std::string_view rel) {
+  std::string out(dir);
+  if (!out.empty() && out.back() != '/' && out.back() != '\\') out += '/';
+  out.append(rel.data(), rel.size());
+  return out;
+}
+
+// JSON 字符串转义还原（用于按需读取的 directory 原文）。
+std::string unescapeJson(const std::string &s) {
+  std::string out;
+  bool esc = false;
+  for (char c : s) {
+    if (esc) {
+      if (c == 'n') out += '\n';
+      else if (c == 't') out += '\t';
+      else if (c == 'r') out += '\r';
+      else out += c;  // \" \\ \/ 等
+      esc = false;
+    } else if (c == '\\') {
+      esc = true;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+bool CompileIndex::scanEntries(const std::string &path, std::vector<Rec> *recs,
+                               std::string *pool, std::string *err) {
   std::ifstream f(path, std::ios::binary);
   if (!f) {
     if (err) *err = "cannot open: " + path;
@@ -73,7 +162,7 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
   bool capturing_key = false;
 
   // 值捕获状态：file 需累积反转义内容；directory 记原文区间 + 反转义内容
-  // （相对 file 条目预计算绝对归一键用，见 build）。
+  // （相对 file 条目预计算绝对归一键用，见下方条目收尾）。
   enum Cap { kNone, kFile, kDir } cap = kNone;
   size_t val_start = 0;
 
@@ -177,9 +266,35 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
         if (depth > 0) {
           --depth;
           if (depth == 0 && has_file) {
-            // 条目区间含闭合 '}'（build 里 length = end - start + 1）
-            out->push_back(FileEntry{entry_start, abs, std::move(file_path),
-                                     dir_off, dir_len, std::move(dir_path)});
+            // 条目区间含闭合 '}'（length = end - start + 1）。直接写入紧凑
+            // 存储：键/absKey 追加到 pool，定长 Rec 追加到 recs。
+            const size_t entry_len = abs - entry_start + 1;
+            if (entry_len > std::numeric_limits<uint32_t>::max() ||
+                dir_len > std::numeric_limits<uint32_t>::max()) {
+              if (err) *err = "entry too large to index: " + path;
+              return false;
+            }
+            Rec r;
+            r.offset = static_cast<uint64_t>(entry_start);
+            r.length = static_cast<uint32_t>(entry_len);
+            r.dirOff = static_cast<uint64_t>(dir_off);
+            r.dirLen = static_cast<uint32_t>(dir_len);
+            if (!appendPool(pool, file_path, &r.keyOff, &r.keyLen)) {
+              if (err) *err = "file path too long to index: " + path;
+              return false;
+            }
+            // 相对 file + 绝对 directory：建索引时一次性预计算绝对归一键，
+            // 查询期 O(log n) 命中，不再落线性兜底（每条 seek+read directory）。
+            if (!isAbsolutePath(file_path) && isAbsolutePath(dir_path)) {
+              const std::string absKey =
+                  normalizeCompare(absolutePath(joinPath(dir_path, file_path)));
+              if (!absKey.empty() &&
+                  !appendPool(pool, absKey, &r.absOff, &r.absLen)) {
+                if (err) *err = "abs key too long to index: " + path;
+                return false;
+              }
+            }
+            recs->push_back(r);
             resetEntry();
           }
         }
@@ -199,117 +314,151 @@ bool scanEntries(const std::string &path, std::vector<FileEntry> *out,
   return true;
 }
 
-// 把路径分隔符统一为 '/'，便于跨平台比较：
-// Windows 上 _fullpath 返回反斜杠，而 compile_commands.json 常为正斜杠，
-// 归一后两者才能精确比较。
-std::string normalizeSlashes(std::string p) {
-  for (auto &c : p) {
-    if (c == '\\') c = '/';
-  }
-  return p;
-}
-
-// 比较专用规范化：先统一斜杠；Windows 盘符与路径段一并转小写（NTFS 不区分大小写）。
-// 背景：VSCode 的 document.uri.fsPath 返回小写盘符（d:\...），而 compile_commands 条目
-// 常存大写盘符（D:/...）；GetFullPathName/_fullpath 保留输入盘符原始大小写，不折叠，
-// 只统一斜杠后字符串比较仍不等，导致插件路径失配（命令行传相对路径走绝对化兜底才命中）。
-std::string normalizeCompare(std::string p) {
-  p = normalizeSlashes(std::move(p));
-#ifdef _WIN32
-  for (auto &c : p) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-#endif
-  return p;
-}
-
-// 把路径解析为绝对路径（基于当前工作目录），失败返回空串。
-// 用于把用户传入的相对路径与 compile_commands 中的绝对路径对齐。
-// 返回前归一为 '/' 分隔符。
-std::string absolutePath(const std::string &p) {
-  std::string out;
-#ifdef _WIN32
-  char buf[_MAX_PATH];
-  if (_fullpath(buf, p.c_str(), _MAX_PATH)) out = buf;
-#else
-  char buf[PATH_MAX];
-  if (realpath(p.c_str(), buf)) out = buf;
-#endif
-  return normalizeSlashes(out);
-}
-
-// 判断路径是否绝对：Unix 以 '/' 开头；Windows 还认盘符 'X:'。
-bool isAbsolutePath(const std::string &p) {
-  if (!p.empty() && (p[0] == '/' || p[0] == '\\')) return true;
-#ifdef _WIN32
-  if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) &&
-      p[1] == ':')
-    return true;
-#endif
-  return false;
-}
-
-// 拼接 directory 与相对 file（补一个分隔符）。
-std::string joinPath(const std::string &dir, const std::string &rel) {
-  std::string out = dir;
-  if (!out.empty() && out.back() != '/' && out.back() != '\\') out += '/';
-  out += rel;
-  return out;
-}
-
-// JSON 字符串转义还原（用于按需读取的 directory 原文）。
-std::string unescapeJson(const std::string &s) {
-  std::string out;
-  bool esc = false;
-  for (char c : s) {
-    if (esc) {
-      if (c == 'n') out += '\n';
-      else if (c == 't') out += '\t';
-      else if (c == 'r') out += '\r';
-      else out += c;  // \" \\ \/ 等
-      esc = false;
-    } else if (c == '\\') {
-      esc = true;
-    } else {
-      out += c;
+void CompileIndex::sortAndDedupe(std::vector<Rec> *recs,
+                                 const std::string &pool) {
+  const size_t n = recs->size();
+  if (n < 2) return;
+  auto keyAt = [&pool, recs](size_t i) -> std::string_view {
+    const Rec &r = (*recs)[i];
+    return std::string_view(pool.data() + r.keyOff, r.keyLen);
+  };
+  // 已严格升序（缓存往返的常见情形）：无需排序/去重，零临时内存。
+  bool sorted = true;
+  for (size_t i = 1; i < n; ++i) {
+    if (!(keyAt(i - 1) < keyAt(i))) {
+      sorted = false;
+      break;
     }
   }
-  return out;
-}
+  if (sorted) return;
 
-}  // namespace
+  // 按下标排序（只分配 4B/条的 order），同键按插入序号升序 → 同键 run 的
+  // 最后一个即 last-wins（等价旧 idx_[key] = ... 的覆盖语义，且保持 map 的
+  // 字典序迭代）。不直接 std::stable_sort 记录（那要一份 n 条记录的临时缓冲）。
+  std::vector<uint32_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = static_cast<uint32_t>(i);
+  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    const std::string_view ka = keyAt(a), kb = keyAt(b);
+    if (ka != kb) return ka < kb;
+    return a < b;
+  });
+  std::vector<Rec> out;
+  out.reserve(n);
+  for (size_t i = 0; i < n;) {
+    size_t j = i + 1;
+    const std::string_view k = keyAt(order[i]);
+    while (j < n && keyAt(order[j]) == k) ++j;
+    out.push_back((*recs)[order[j - 1]]);
+    i = j;
+  }
+  recs->swap(out);
+}
 
 void CompileIndex::rebuildNorm() {
   norm_.clear();
-  for (auto &kv : idx_) {
-    // first-wins：与旧线性扫描的命中顺序一致（重复归一键极少见）
-    norm_.emplace(normalizeCompare(kv.first), kv.first);
-    if (!kv.second.absKey.empty()) norm_.emplace(kv.second.absKey, kv.first);
+  normPool_.clear();
+  const size_t n = recs_.size();
+  if (n == 0) return;
+  size_t withAbs = 0;
+  for (const Rec &r : recs_) withAbs += (r.absLen != 0) ? 1 : 0;
+  norm_.reserve(n + withAbs);
+  for (size_t i = 0; i < n; ++i) {
+    const Rec &r = recs_[i];
+    const std::string_view raw = keyOf(r);
+    const std::string norm = normalizeCompare(std::string(raw));
+    uint64_t off;
+    uint32_t len;
+    if (norm.size() == raw.size() &&
+        std::memcmp(norm.data(), raw.data(), raw.size()) == 0) {
+      // 原始键本身已是归一键形态（小写 + 正斜杠）：零拷贝指向 pool_。
+      off = kFromPoolBit | r.keyOff;
+      len = r.keyLen;
+    } else if (norm.size() <= std::numeric_limits<uint32_t>::max()) {
+      off = static_cast<uint64_t>(normPool_.size());
+      len = static_cast<uint32_t>(norm.size());
+      if (!norm.empty()) normPool_.append(norm.data(), norm.size());
+    } else {
+      continue;  // 路径 >4GiB：不可能出现在真实 db，跳过该归一键
+    }
+    // first-wins：与旧线性扫描的命中顺序一致（同归一键按记录序，记录内
+    // 先原始键归一、后 absKey，与旧 rebuildNorm 的两次 emplace 顺序一致）。
+    norm_.push_back(NormRef{off, len, static_cast<uint32_t>(i * 2)});
+    if (r.absLen != 0)
+      norm_.push_back(NormRef{kFromPoolBit | r.absOff, r.absLen,
+                              static_cast<uint32_t>(i * 2 + 1)});
   }
+  auto normKey = [this](const NormRef &r) -> std::string_view {
+    const char *base = (r.off & kFromPoolBit) ? pool_.data() : normPool_.data();
+    return std::string_view(base + (r.off & ~kFromPoolBit), r.len);
+  };
+  std::sort(norm_.begin(), norm_.end(),
+            [&normKey](const NormRef &a, const NormRef &b) {
+              const std::string_view ka = normKey(a), kb = normKey(b);
+              if (ka != kb) return ka < kb;
+              return a.order < b.order;
+            });
+  // 原地去重，每个归一键保留 order 最小（插入最早）的那条 = first-wins。
+  size_t w = 0;
+  for (size_t i = 0; i < norm_.size(); ++i) {
+    if (w > 0 && normKey(norm_[w - 1]) == normKey(norm_[i])) continue;
+    norm_[w++] = norm_[i];
+  }
+  norm_.resize(w);
+}
+
+std::string_view CompileIndex::keyOf(const Rec &r) const {
+  return std::string_view(pool_.data() + r.keyOff, r.keyLen);
+}
+
+std::string_view CompileIndex::absKeyOf(const Rec &r) const {
+  return std::string_view(pool_.data() + r.absOff, r.absLen);
+}
+
+std::string_view CompileIndex::normKeyOf(const NormRef &r) const {
+  const char *base = (r.off & kFromPoolBit) ? pool_.data() : normPool_.data();
+  return std::string_view(base + (r.off & ~kFromPoolBit), r.len);
+}
+
+const CompileIndex::Rec *CompileIndex::findExact(std::string_view file) const {
+  const auto it = std::lower_bound(
+      recs_.begin(), recs_.end(), file,
+      [this](const Rec &r, std::string_view key) { return keyOf(r) < key; });
+  if (it == recs_.end() || keyOf(*it) != file) return nullptr;
+  return &*it;
+}
+
+const CompileIndex::Rec *CompileIndex::findNormalized(
+    std::string_view normalized) const {
+  const auto it =
+      std::lower_bound(norm_.begin(), norm_.end(), normalized,
+                       [this](const NormRef &r, std::string_view key) {
+                         return normKeyOf(r) < key;
+                       });
+  if (it == norm_.end() || normKeyOf(*it) != normalized) return nullptr;
+  return &recs_[it->order >> 1];
 }
 
 bool CompileIndex::build(const std::string &jsonPath, std::string *err) {
-  // 分块流式扫描：不把整份文件读进内存（首次建索引内存峰值与文件大小解耦）
-  std::vector<FileEntry> entries;
-  if (!scanEntries(jsonPath, &entries, err)) return false;
+  // 分块流式扫描并直接写入紧凑存储：不把整份文件读进内存，也不攒中间
+  // vector<FileEntry>（失败时已有索引保持不变）。
+  std::vector<Rec> recs;
+  std::string pool;
+  if (!scanEntries(jsonPath, &recs, &pool, err)) return false;
 
   // 记录 mtime + size（isStale 双检：mtime 秒级精度下同秒重写靠 size 兜住）
+  std::time_t newMtime = mtime_;
+  long long newSize = size_;
   struct stat st;
   if (stat(jsonPath.c_str(), &st) == 0) {
-    mtime_ = st.st_mtime;
-    size_ = static_cast<long long>(st.st_size);
+    newMtime = st.st_mtime;
+    newSize = static_cast<long long>(st.st_size);
   }
+  sortAndDedupe(&recs, pool);
 
-  idx_.clear();
-  for (auto &e : entries) {
-    Entry ie{e.start, e.end - e.start + 1, e.dirOff, e.dirLen, {}};
-    // 相对 file + 绝对 directory：建索引时一次性预计算绝对归一键，
-    // 查询期 O(log n) 命中，不再落线性兜底（每条 seek+read directory）。
-    if (!isAbsolutePath(e.path) && isAbsolutePath(e.dir)) {
-      ie.absKey = normalizeCompare(absolutePath(joinPath(e.dir, e.path)));
-    }
-    idx_[e.path] = std::move(ie);
-  }
+  recs_.swap(recs);
+  pool_.swap(pool);
+  mtime_ = newMtime;
+  size_ = newSize;
   rebuildNorm();
   jsonPath_ = jsonPath;
   return true;
@@ -317,50 +466,48 @@ bool CompileIndex::build(const std::string &jsonPath, std::string *err) {
 
 bool CompileIndex::locate(const std::string &file, size_t *offset,
                           size_t *length) const {
-  auto it = idx_.find(file);
-  if (it == idx_.end()) return false;
-  if (offset) *offset = it->second.offset;
-  if (length) *length = it->second.length;
+  const Rec *r = findExact(std::string_view(file.data(), file.size()));
+  if (!r) return false;
+  if (offset) *offset = static_cast<size_t>(r->offset);
+  if (length) *length = static_cast<size_t>(r->length);
   return true;
 }
 
 bool CompileIndex::readEntry(const std::string &file,
                              std::string *entryJson) const {
+  const std::string_view fv(file.data(), file.size());
   // 精确命中：O(log n)
-  auto it = idx_.find(file);
-  if (it != idx_.end())
-    return readAt(it->second.offset, it->second.length, entryJson);
+  if (const Rec *r = findExact(fv))
+    return readAt(static_cast<size_t>(r->offset), r->length, entryJson);
   // 归一命中（斜杠方向 + Windows 盘符/路径段大小写）：预建 norm_ 表，
   // O(log n)。覆盖 VSCode fsPath 小写盘符 vs compile_commands 大写盘符。
-  auto nit = norm_.find(normalizeCompare(file));
-  if (nit != norm_.end()) {
-    auto kit = idx_.find(nit->second);
-    if (kit != idx_.end())
-      return readAt(kit->second.offset, kit->second.length, entryJson);
-  }
+  if (const Rec *r = findNormalized(normalizeCompare(file)))
+    return readAt(static_cast<size_t>(r->offset), r->length, entryJson);
 
   // 第二遍兜底：compile_commands 里是绝对路径而用户传相对路径时，先把用户路径绝对化，
   // 再与"条目绝对路径"或"directory 拼接相对 file"归一后的结果比较。
+  // 按原始键升序（与旧 std::map 迭代序一致）。
   std::string abs = absolutePath(file);
   if (abs.empty()) return false;
   const std::string nabs = normalizeCompare(abs);
-  for (auto &kv : idx_) {
+  for (const Rec &r : recs_) {
+    const std::string_view key = keyOf(r);
     std::string kabs;
-    if (isAbsolutePath(kv.first)) {
-      kabs = absolutePath(kv.first);
-    } else if (kv.second.dirLen > 0) {
+    if (isAbsolutePath(key)) {
+      kabs = absolutePath(std::string(key));
+    } else if (r.dirLen > 0) {
       // 条目 file 是相对路径：基准是该条目的 directory（真实 monorepo 常见，
       // 如鸿蒙 "file":"../../../foundation/..." + "directory":"/srv/workspace/..."），
       // 不是当前工作目录。按需读 directory 原文后反转义，再拼接绝对化比较。
       std::string dirRaw;
-      if (readAt(kv.second.dirOff, kv.second.dirLen, &dirRaw)) {
+      if (readAt(static_cast<size_t>(r.dirOff), r.dirLen, &dirRaw)) {
         std::string dir = unescapeJson(dirRaw);
         if (!dir.empty() && isAbsolutePath(dir))
-          kabs = absolutePath(joinPath(dir, kv.first));
+          kabs = absolutePath(joinPath(dir, key));
       }
     }
     if (!kabs.empty() && normalizeCompare(kabs) == nabs) {
-      return readAt(kv.second.offset, kv.second.length, entryJson);
+      return readAt(static_cast<size_t>(r.offset), r.length, entryJson);
     }
   }
   return false;
@@ -382,11 +529,12 @@ bool CompileIndex::saveCache(const std::string &cachePath) const {
   // v4：相对 file 条目预计算绝对归一键（"a" 字段，skia 真实 db 全相对路径，
   // 无此键绝对查询落线性兜底 ~100ms）。v3：键 JSON 转义修复 + #src 状态行。
   // 旧缓存不兼容，loadCache 返回 false 由调用方重建。
+  // 输出序 = recs_ 的原始键升序（与旧 std::map 迭代序一致），格式逐字节不变。
   f << "#logc-idx-v4\n";
   f << "#src " << size_ << " " << mtime_ << "\n";
   // 键含反斜杠（Windows 路径）或引号时必须转义：loadCache 按 JSON 转义解析，
   // 不转义则 "\x" 被当转义序列、反斜杠被吞，缓存往返后 key 损坏、查找失败。
-  auto esc = [](const std::string &s) {
+  auto esc = [](std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8);
     for (char c : s) {
@@ -395,12 +543,11 @@ bool CompileIndex::saveCache(const std::string &cachePath) const {
     }
     return out;
   };
-  for (auto &kv : idx_) {
-    f << "{\"f\":\"" << esc(kv.first) << "\",\"o\":" << kv.second.offset
-      << ",\"l\":" << kv.second.length << ",\"d\":" << kv.second.dirOff
-      << ",\"dl\":" << kv.second.dirLen;
-    if (!kv.second.absKey.empty())
-      f << ",\"a\":\"" << esc(kv.second.absKey) << "\"";
+  for (const Rec &r : recs_) {
+    f << "{\"f\":\"" << esc(keyOf(r)) << "\",\"o\":" << r.offset
+      << ",\"l\":" << r.length << ",\"d\":" << r.dirOff
+      << ",\"dl\":" << r.dirLen;
+    if (r.absLen != 0) f << ",\"a\":\"" << esc(absKeyOf(r)) << "\"";
     f << "}\n";
   }
   return f.good();
@@ -417,8 +564,13 @@ bool CompileIndex::loadCache(const std::string &cachePath,
   std::string srcLine;
   if (!std::getline(f, srcLine) || srcLine.rfind("#src ", 0) != 0) return false;
   std::istringstream is(srcLine.substr(5));
-  if (!(is >> size_ >> mtime_)) return false;
-  idx_.clear();
+  long long newSize = 0;
+  std::time_t newMtime = 0;
+  if (!(is >> newSize >> newMtime)) return false;
+
+  // 解析到局部紧凑存储，成功后再换入（格式错误/失败时不破坏已有索引）。
+  std::vector<Rec> recs;
+  std::string pool;
   std::string line;
   while (std::getline(f, line)) {
     // 解析 {"f":"...","o":123,"l":456}；file 用 JSON 转义
@@ -467,14 +619,28 @@ bool CompileIndex::loadCache(const std::string &cachePath,
     long long o = num("o"), l = num("l");
     long long d = num("d"), dl = num("dl");
     if (file.empty() || o < 0 || l < 0) continue;
-    Entry e;
-    e.offset = static_cast<size_t>(o);
-    e.length = static_cast<size_t>(l);
-    if (d > 0) e.dirOff = static_cast<size_t>(d);
-    if (dl > 0) e.dirLen = static_cast<size_t>(dl);
-    e.absKey = val("a");
-    idx_[file] = std::move(e);
+    Rec r;
+    r.offset = static_cast<uint64_t>(o);
+    r.length = static_cast<uint32_t>(l);
+    if (d > 0) r.dirOff = static_cast<uint64_t>(d);
+    if (dl > 0) r.dirLen = static_cast<uint32_t>(dl);
+    if (!appendPool(&pool, file, &r.keyOff, &r.keyLen)) continue;
+    std::string absKey = val("a");
+    if (!absKey.empty()) {
+      r.absOff = static_cast<uint64_t>(pool.size());
+      r.absLen = static_cast<uint32_t>(absKey.size());
+      pool += absKey;
+    }
+    recs.push_back(r);
   }
+  // 旧实现用 std::map 插入（同键后者覆盖）再按升序遍历建 norm_；这里排序时
+  // 同键按 cache 行序取最后一条，保持同样的 last-wins 与字典序。
+  sortAndDedupe(&recs, pool);
+
+  recs_.swap(recs);
+  pool_.swap(pool);
+  mtime_ = newMtime;
+  size_ = newSize;
   rebuildNorm();
   jsonPath_ = jsonPath;
   return true;

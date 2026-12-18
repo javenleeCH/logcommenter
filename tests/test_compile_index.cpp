@@ -316,6 +316,201 @@ TEST_CASE(index_streaming_chunk_boundary) {
   std::remove((p + ".logc-idx").c_str());
 }
 
+TEST_CASE(index_many_entries_compact_storage_lookup) {
+  // 新紧凑存储（按原始键排序的 Rec 数组 + 键池 + 归一键表）：大量条目、
+  // 乱序写入、混合正反斜杠、相对 file（absKey 预计算）下 locate/readEntry/
+  // 归一命中/缓存往返都必须与旧 std::map 实现行为一致。
+  namespace fs = std::filesystem;
+  std::string base =
+      tmpDir() + "/logc_many_" +
+      std::to_string(
+          std::chrono::system_clock::now().time_since_epoch().count());
+  std::string outDir = base + "/out";
+  std::string srcDir = base + "/foundation/src";
+  fs::create_directories(outDir);
+  fs::create_directories(srcDir);
+  const int kAbs = 1500;
+  const int kRel = 40;
+  for (int i = 0; i < kRel; ++i) {
+    std::ofstream f(srcDir + "/r" + std::to_string(i) + ".cpp");
+    f << "int r" << i << " = " << i << ";\n";
+  }
+  auto esc = [](const std::string &s) {
+    std::string o;
+    for (char c : s) {
+      if (c == '\\' || c == '"') o += '\\';
+      o += c;
+    }
+    return o;
+  };
+  std::string db = base + "/db.json";
+  {
+    std::ofstream f(db, std::ios::trunc);
+    f << "[\n";
+    bool first = true;
+    auto emit = [&](const std::string &dir, const std::string &file,
+                    const std::string &cmd) {
+      if (!first) f << ",\n";
+      first = false;
+      f << "  {\"directory\":\"" << esc(dir) << "\",\"file\":\"" << esc(file)
+        << "\",\"command\":\"" << esc(cmd) << "\"}";
+    };
+    // 故意按原始键降序写入（迫使排序/去重生效），每三条里一条用反斜杠。
+    for (int i = 0; i < kAbs; ++i) {
+      if (i % 3 == 1) continue;
+      std::string file = "D:/work/src/mod_" + std::to_string(kAbs - i) +
+                         "/file_" + std::to_string(kAbs - i) + ".cpp";
+      if (i % 3 == 2) {
+        for (char &c : file)
+          if (c == '/') c = '\\';
+      }
+      emit("D:\\work\\build", file, "cl /c " + file);
+    }
+    // 相对 file + 绝对 directory：absKey 在建索引时预计算。
+    for (int i = 0; i < kRel; ++i)
+      emit(outDir, "../foundation/src/r" + std::to_string(i) + ".cpp",
+           "g++ -c rel" + std::to_string(i));
+    // 同一原始键重复出现：后写入者 last-wins。
+    emit("D:/work/build", "D:/work/dup/k.cpp", "dup-old");
+    emit("D:/work/build", "D:/work/dup/k.cpp", "dup-new");
+    f << "\n]\n";
+  }
+  CompileIndex idx;
+  std::string err;
+  EXPECT_TRUE(idx.build(db, &err));
+  EXPECT_EQ(idx.size(), static_cast<size_t>(kAbs - kAbs / 3 + kRel + 1));
+
+  auto readRegion = [&](size_t off, size_t len) {
+    std::ifstream f(db, std::ios::binary);
+    f.seekg(static_cast<std::streamoff>(off));
+    std::string s(len, '\0');
+    f.read(&s[0], static_cast<std::streamsize>(len));
+    return s;
+  };
+  std::string entry;
+  for (int i = 0; i < kAbs; i += 7) {
+    if (i % 3 == 1) continue;
+    std::string file = "D:/work/src/mod_" + std::to_string(kAbs - i) +
+                       "/file_" + std::to_string(kAbs - i) + ".cpp";
+    if (i % 3 == 2) {
+      for (char &c : file)
+        if (c == '/') c = '\\';
+    }
+    size_t off = 0, len = 0;
+    EXPECT_TRUE(idx.locate(file, &off, &len));
+    EXPECT_TRUE(len > 0);
+    EXPECT_TRUE(idx.readEntry(file, &entry));
+    EXPECT_CONTAINS(entry, "cl /c");
+    // locate 区间必须正好是 readEntry 读到的原始条目 JSON。
+    EXPECT_EQ(readRegion(off, len), entry);
+  }
+  // 归一命中：正斜杠原始键用反斜杠查询（两平台归一后相同）。
+  EXPECT_TRUE(idx.readEntry("D:\\work\\src\\mod_1500\\file_1500.cpp", &entry));
+  EXPECT_CONTAINS(entry, "mod_1500/file_1500.cpp");
+  // 相对 file 条目：直接用真实绝对路径查询（走预计算 absKey，O(log n)）。
+  for (int i = 0; i < kRel; i += 5) {
+    EXPECT_TRUE(
+        idx.readEntry(srcDir + "/r" + std::to_string(i) + ".cpp", &entry));
+    EXPECT_CONTAINS(entry, "rel" + std::to_string(i));
+  }
+  // 重复原始键 last-wins（精确与归一命中都只能看到唯一存活的记录）。
+  EXPECT_TRUE(idx.readEntry("D:/work/dup/k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+  EXPECT_TRUE(idx.readEntry("D:\\work\\dup\\k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+
+  // 缓存 v4 往返：输出按原始键升序（与旧 map 迭代序一致），loadCache 重建
+  // 紧凑存储与归一键表后查找语义不变。
+  std::string cache = db + ".logc-idx";
+  EXPECT_TRUE(idx.saveCache(cache));
+  {
+    std::ifstream cf(cache);
+    std::string ctxt((std::istreambuf_iterator<char>(cf)),
+                     std::istreambuf_iterator<char>());
+    EXPECT_TRUE(ctxt.rfind("#logc-idx-v4", 0) == 0);
+    size_t posRel = ctxt.find("\"f\":\"../foundation/src/r0.cpp\"");
+    size_t posDup = ctxt.find("\"f\":\"D:/work/dup/k.cpp\"");
+    size_t posMod = ctxt.find("\"f\":\"D:/work/src/mod_1500/file_1500.cpp\"");
+    EXPECT_TRUE(posRel != std::string::npos);
+    EXPECT_TRUE(posDup != std::string::npos);
+    EXPECT_TRUE(posMod != std::string::npos);
+    EXPECT_TRUE(posRel < posDup && posDup < posMod);
+  }
+  CompileIndex idx2;
+  EXPECT_TRUE(idx2.loadCache(cache, db));
+  EXPECT_EQ(idx2.size(), idx.size());
+  EXPECT_FALSE(idx2.isStale());
+  EXPECT_TRUE(idx2.readEntry("D:\\work\\src\\mod_1500\\file_1500.cpp", &entry));
+  EXPECT_CONTAINS(entry, "mod_1500/file_1500.cpp");
+  EXPECT_TRUE(idx2.readEntry(srcDir + "/r35.cpp", &entry));
+  EXPECT_CONTAINS(entry, "rel35");
+  EXPECT_TRUE(idx2.readEntry("D:/work/dup/k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+  EXPECT_TRUE(idx2.readEntry("D:\\work\\dup\\k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+  size_t off1 = 0, len1 = 0, off2 = 0, len2 = 0;
+  // locate 只做精确键命中（归一命中仅 readEntry 提供），故用原始正斜杠键。
+  EXPECT_TRUE(idx.locate("D:/work/src/mod_1500/file_1500.cpp", &off1, &len1));
+  EXPECT_TRUE(idx2.locate("D:/work/src/mod_1500/file_1500.cpp", &off2, &len2));
+  EXPECT_TRUE(off1 > 0 && len1 > 0);
+  EXPECT_EQ(off1, off2);
+  EXPECT_EQ(len1, len2);
+  fs::remove_all(base);
+}
+
+TEST_CASE(index_norm_first_wins_and_duplicate_last_wins) {
+  // 归一键碰撞：两个原始键（正斜杠 / 混入反斜杠）归一后相同，归一命中必须
+  // 取原始键字典序在前的那条（旧 norm_ 表 first-wins）；同一原始键重复出现
+  // 则后写入者覆盖（旧 idx_[key] = ... 语义），且唯一存活记录即后者。
+  std::string db = tmpDir() + "/logc_norm_collide.json";
+  {
+    std::ofstream f(db, std::ios::trunc);
+    f << "[\n"
+      << "  {\"directory\":\"/proj\",\"file\":\"D:/x/a.cpp\","
+         "\"command\":\"forward-first\"},\n"
+      << "  {\"directory\":\"/proj\",\"file\":\"D:/x\\\\a.cpp\","
+         "\"command\":\"mixed-second\"},\n"
+      << "  {\"directory\":\"/proj\",\"file\":\"D:/dup/k.cpp\","
+         "\"command\":\"dup-old\"},\n"
+      << "  {\"directory\":\"/proj\",\"file\":\"D:/dup/k.cpp\","
+         "\"command\":\"dup-new\"}\n"
+      << "]\n";
+  }
+  CompileIndex idx;
+  std::string err;
+  EXPECT_TRUE(idx.build(db, &err));
+  EXPECT_EQ(idx.size(), 3u);
+  std::string entry;
+  // 精确命中：两个碰撞原始键各自命中自己的条目。
+  EXPECT_TRUE(idx.readEntry("D:/x/a.cpp", &entry));
+  EXPECT_CONTAINS(entry, "forward-first");
+  EXPECT_TRUE(idx.readEntry("D:/x\\a.cpp", &entry));
+  EXPECT_CONTAINS(entry, "mixed-second");
+  // 归一命中（查询写作全反斜杠；两平台归一后都等于 D:/x/a.cpp）→ first-wins。
+  EXPECT_TRUE(idx.readEntry("D:\\x\\a.cpp", &entry));
+  EXPECT_CONTAINS(entry, "forward-first");
+  // 重复原始键：精确命中与归一命中都只能看到 last-wins 的唯一记录。
+  EXPECT_TRUE(idx.readEntry("D:/dup/k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+  EXPECT_TRUE(idx.readEntry("D:\\dup\\k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+  size_t off = 0, len = 0;
+  EXPECT_TRUE(idx.locate("D:/dup/k.cpp", &off, &len));
+  EXPECT_TRUE(idx.locate("D:/x/a.cpp", &off, &len));
+  // 缓存往返后语义不变（归一键表由 loadCache 重建）。
+  std::string cache = db + ".logc-idx";
+  EXPECT_TRUE(idx.saveCache(cache));
+  CompileIndex idx2;
+  EXPECT_TRUE(idx2.loadCache(cache, db));
+  EXPECT_EQ(idx2.size(), 3u);
+  EXPECT_TRUE(idx2.readEntry("D:\\x\\a.cpp", &entry));
+  EXPECT_CONTAINS(entry, "forward-first");
+  EXPECT_TRUE(idx2.readEntry("D:\\dup\\k.cpp", &entry));
+  EXPECT_CONTAINS(entry, "dup-new");
+  std::remove(db.c_str());
+  std::remove(cache.c_str());
+}
+
 TEST_CASE(index_cache_v1_rejected) {
   // 旧版缓存（无 #logc-idx-v4 首行标记）应被拒绝，由调用方重建。
   std::string p = makeFixture();
