@@ -1,5 +1,13 @@
 # logcommenter 规划 vs 现状差距分析
 
+> **2026-12-19 状态更新（v0.6.1）**：N8 缓解——新增公开 **`--prewarm`** 同步预热 PCH
+> （合成重 TU：`--prewarm` 1.65s，随后首次 inject 0.60s，命中 PCH 暖路径）；后台自动
+> PCH 构建降到低优先级（Windows `BELOW_NORMAL_PRIORITY_CLASS` / POSIX `nice(10)`），
+> 并发首次解析 2.2s→~2.0s（无后台基线 ~1.6s）。`bench_parse.py` 增
+> `prewarm_ms`/`after_prewarm_inject_ms`。新增 MCP 客户端/编辑器接入文档
+> `docs/MCP_CLIENTS.md` 与最小示例 `examples/mcp_smoke.py`。N8 仍开放（真实重工程冷解析
+> 约 2.9s，1–2s NFR 未达）；`src/clang` 覆盖率门禁维持 80%（实测 85.5% 行）。
+
 > **2026-12-18 状态更新（v0.6.0）**：本轮关闭 **P5**（`compile_commands.json` 不可读/损坏、
 > 临时单条 db 创建/加载失败、clang 解析失败 → 清空残留 edits、降级模板日志 + warning，
 > CLI 退出 0 / MCP 非 isError；降级失败仍报错。回归：bgroup I/I2/I3、e2e_mcp P10、

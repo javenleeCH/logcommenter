@@ -39,7 +39,17 @@
   改引擎代码后不要下调）。
 - 重 TU 解析耗时基准（N8，本地/可选）：`python3 tools/bench_parse.py <logcommenter>
   [headers=80] [per_header=12]` 生成合成重模板工程，测 cold / PCH 暖解析 / MCP 首次
-  parse / AST 缓存命中；仅作基准，不进 CI 门禁（runner 计时抖动）。
+  parse / AST 缓存命中 / `--prewarm` / 预热后 inject；仅作基准，不进 CI 门禁（runner
+  计时抖动）。2026-12-19 实测：cold 2178ms / PCH 暖 578ms / MCP parse 563ms / AST 命中
+  34ms / `--prewarm` 1648ms / 预热后 inject 597ms。
+- `--prewarm`（公开预热入口）：`--prewarm --file <src> --compile-commands <cc>` 与隐藏
+  `--logc-internal-pch` 共用 `buildPchCache` 同步构建 PCH 后退出 0（不产出 edit；缺参数
+  退出 2；构建失败退出 1）。后台自动 PCH 构建已降优先级：Windows 用
+  `CreateProcessA(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)`（原 `_spawnl(_P_DETACH)`），
+  POSIX fork 子进程 `nice(10)`——合成重 TU 并发首次解析 2.2s→~2.0s（无后台基线 ~1.6s）。
+  改 PCH 预热/后台构建后必跑 bgroup H/H2 与 bench_parse。
+- MCP 客户端接入文档：`docs/MCP_CLIENTS.md`；最小可运行示例 `examples/mcp_smoke.py`
+  （Python 标准库，握手→stats→inject×2→stats）。改 MCP 协议/schema 时同步更新两者。
 - 性能门禁（core-only，CI core job Linux 跑）：`tools/bench_big_cc.py <logcommenter_bench> [mb]`
   生成数百 MB 合成 MSVC 风格 compile_commands，断言冷扫/缓存往返/单条定位耗时与峰值 RSS。
   `tools/gen_big_cc.py` 的文件命名约定与 `tools/bench_index.cpp` 强耦合，改一处必须同步另一处。

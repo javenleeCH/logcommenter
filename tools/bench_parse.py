@@ -159,6 +159,17 @@ def main():
                      pch_wait)
         warm_wall, warm_timing, _ = run_cli(exe, src, cc)
         mcp_first, mcp_second = mcp_times(exe, src, cc)
+        # 公开 --prewarm 路径：移除 PCH 后同步预热，再跑实际注入（应命中 PCH）
+        shutil.rmtree(cc + ".logc-pch", ignore_errors=True)
+        t0 = time.perf_counter()
+        rp = subprocess.run([exe, "--prewarm", "--file", src,
+                             "--compile-commands", cc],
+                            capture_output=True, text=True, encoding="utf-8")
+        prewarm_ms = (time.perf_counter() - t0) * 1000.0
+        if rp.returncode != 0:
+            sys.exit("bench_parse: --prewarm failed:\n%s\n%s" %
+                     (rp.stdout, rp.stderr))
+        after_wall, after_timing, _ = run_cli(exe, src, cc)
         out = {
             "headers": headers, "per_header": per_header,
             "cold_ms": round(cold_timing if cold_timing is not None else cold_wall, 1),
@@ -166,6 +177,9 @@ def main():
             "pch_build_wait_s": round(pch_wait, 1),
             "mcp_parse_ms": round(mcp_first, 1),
             "mcp_cache_hit_ms": round(mcp_second, 1),
+            "prewarm_ms": round(prewarm_ms, 1),
+            "after_prewarm_inject_ms": round(
+                after_timing if after_timing is not None else after_wall, 1),
         }
         print(json.dumps(out))
     finally:

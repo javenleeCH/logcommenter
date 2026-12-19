@@ -117,6 +117,17 @@ TEST_CASE(args_unknown_option) {
   EXPECT_FALSE(a.error.empty());
 }
 
+TEST_CASE(args_prewarm_flag) {
+  // --prewarm：同步预热 PCH 缓存的公开入口（与隐藏 --logc-internal-pch 同路径）
+  auto a = parseVec({"prog", "--prewarm", "--file", "a.cpp",
+                     "--compile-commands", "cc.json"});
+  EXPECT_TRUE(a.error.empty());
+  EXPECT_TRUE(a.prewarm);
+  EXPECT_TRUE(a.action == Action::kNone);
+  auto b = parseVec({"prog", "--help"});
+  EXPECT_FALSE(b.prewarm);
+}
+
 TEST_CASE(args_version_flag) {
   // --version 单独使用即合法：不需要动作/文件，main 打印版本后退出 0
   auto a = parseVec({"prog", "--version"});

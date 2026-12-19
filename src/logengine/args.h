@@ -33,7 +33,9 @@ struct CliArgs {
   bool mcp = false;  // --mcp：stdio JSON-RPC 服务模式（AST 常驻，CLI 保留）
   bool internalPch = false;  // 隐藏内部旗标 --logc-internal-pch：构建 PCH 缓存
                              // 后退出（由引擎后台 detach 自调用，非用户接口）
-  bool version = false;      // --version：打印版本后退出 0（优先于其他动作）
+  bool prewarm = false;  // --prewarm：同步预热 PCH 前置头缓存后退出（公开入口，
+                         // 与 --logc-internal-pch 同一构建路径；不产出 edit）
+  bool version = false;  // --version：打印版本后退出 0（优先于其他动作）
   bool help = false;
   std::string error;  // 非空表示解析失败
 };

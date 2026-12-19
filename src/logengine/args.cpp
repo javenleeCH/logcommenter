@@ -105,6 +105,8 @@ CliArgs parseArgs(int argc, const char **argv) {
       a.mcp = true;
     } else if (arg == "--logc-internal-pch") {
       a.internalPch = true;
+    } else if (arg == "--prewarm") {
+      a.prewarm = true;
     } else if (arg == "--help" || arg == "-h") {
       a.help = true;
     } else if (arg == "--version") {

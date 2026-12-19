@@ -28,6 +28,7 @@
       [--marker <str>]
   logcommenter --strip --file <path|dir>
   logcommenter --mcp
+  logcommenter --prewarm --file <path> --compile-commands <compile_commands.json>
   logcommenter --version
 
 选项:
@@ -55,6 +56,10 @@
                               friend 头文件）；stdout 仍输出 JSON 便于
                               校验，写失败时退出码 1
   --compile-commands PATH     compile_commands.json 路径（省略则自 --file 目录向上探测）
+  --prewarm                   同步预热 PCH 前置头缓存（<compile_commands>.logc-pch）
+                              后退出 0；之后首次 --inject/--comment 即命中 PCH（不产出
+                              edit；缺 --file/--compile-commands 退出 2）。适合 CI /
+                              编辑器启动 / 重模板工程首次交互前调用
   --version                   打印版本后退出（版本来自 CMake project(VERSION)，
                               MCP serverInfo 同源）
   --help                      帮助
@@ -129,6 +134,13 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
 
 实测（Vulkan 教程工程，vulkan.hpp + glm + glfw 共 5.5 万行模板头）：冷 8.3s → 暖 2.7s。
 
+**`--prewarm` 预热**：重模板 TU 的首次冷解析仍以秒计且会与后台 PCH 构建争用 CPU。
+`logcommenter --prewarm --file <src> --compile-commands <cc>` 同步构建 PCH 后退出 0（无 edit
+输出），之后首次 `--inject`/`--comment` 直接走暖路径；后台自动 PCH 构建也降到低优先级
+（Windows `BELOW_NORMAL_PRIORITY_CLASS` / POSIX `nice(10)`），减少与前景冷解析的争用
+（合成重 TU 并发首次解析 2.2s → ~2.0s，无后台基线 ~1.6s；`--prewarm` 1.65s 后 inject 0.60s）。
+`--mcp` 会话首次调用同样受益于预热；会话内后续调用直接命中 AST 缓存（0.034s）。
+
 ### MCP 服务模式（`--mcp`）：AST 常驻，省掉重复 parse+match
 
 分阶段计时（`LOGC_TIMING=1`）显示 **88–92% 耗时在 clang 解析主文件 + AST 匹配**，
@@ -158,7 +170,8 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
 - **实测**（sample.cpp，Windows 本机）：冷调用 0.92s → 缓存命中 **0.026s**（~35×）；
   重模板 TU 上收益随 parse 耗时线性放大（8s 级 TU 命中后只剩 matcher 的毫秒级）。
   可复现的重 TU 基准 `tools/bench_parse.py`（80 个合成模板头 / 960 个模板类）：冷解析
-  1.77s → PCH 暖解析 0.56s → MCP AST 缓存命中 **0.034s**。
+  1.77–2.18s（随机器负载）→ PCH 暖解析 0.56–0.58s → MCP AST 缓存命中 **0.034s**；
+  `--prewarm` 1.65s 后首次 inject 0.60s。
 - **CLI 形态不变**：不传 `--mcp` 仍是短生命周期进程（起→解析→返回→退出），
   服务模式是调用方显式 opt-in；ASTUnit 构建失败自动回退与 CLI 完全一致的
   ClangTool 路径。回归：`tools/e2e_mcp.py`（CI ast job 三平台）。
@@ -169,6 +182,10 @@ vulkan/glm/STL 这类重模板头让单文件解析动辄 8s+。logcommenter 用
 { "mcpServers": { "logcommenter": {
     "command": "logcommenter", "args": ["--mcp"] } } }
 ```
+
+更完整的客户端/编辑器接入说明见 [docs/MCP_CLIENTS.md](docs/MCP_CLIENTS.md)（配置、工具参数、
+进度通知、`stats` 调优、`--prewarm` 工作流），最小可运行客户端示例见
+[examples/mcp_smoke.py](examples/mcp_smoke.py)。
 
 ## 构建
 
@@ -222,7 +239,7 @@ LOGC_DISABLE_SSL=1 bash tools/fetch_llvm.sh
 
 ## 测试 / CI
 
-- **单测**（`logcommenter_tests`）：105 cases / 3713 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp/--version）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除与重叠拒绝）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。另有引擎层单测（`logcommenter_engine_tests`，25 cases / 123 checks：编译参数清洗 / PCH 路径键 / resource-dir 探测 / 单条 db / 文本降级 / 降级语义 / strip ops）。
+- **单测**（`logcommenter_tests`）：106 cases / 3717 checks，覆盖类型规整与 --template 渲染、TextEdit、偏移索引、CLI 参数（--marker/--strip/--template/--mcp/--version）、compile_commands 自动探测、edit 落盘（file_apply，含区间删除与重叠拒绝）、strip（含同行尾随代码连接删除/IIFE 深度跟踪/CRLF）、inject→strip 往返（500 个随机样本的字节级还原属性测试）、PCH 指令层 preamble 与 MCP 协议 JSON（解析/序列化/\u 代理对/畸形拒绝）。另有引擎层单测（`logcommenter_engine_tests`，25 cases / 123 checks：编译参数清洗 / PCH 路径键 / resource-dir 探测 / 单条 db / 文本降级 / 降级语义 / strip ops）。
 - **GitHub Actions**（`.github/workflows/ci.yml`）：
   - `core` job：纯逻辑，零 Clang 依赖，三平台（Ubuntu/Windows/macOS）快、必绿；Linux 额外跑**性能门禁**（`tools/bench_big_cc.py`：300MB 合成 compile_commands 的流式扫描/缓存/定位耗时与峰值 RSS 断言）与**覆盖率门禁**（gcovr，`src/logengine` 行覆盖 ≥ 85，实测 91.8%）；
   - `ast` job：下载预编译 LLVM 静态工具链（release）+ `find_package` 构建 + E2E smoke——覆盖 `--version`、comment / inject(var) / inject(position) / 注释/注入各自的多行与幂等语义，并包含"应用 TextEdit 后源码仍可解析 + 重复注入幂等"的落盘校验（`tools/e2e_apply_check.py`）；三平台跑 B 组系统测试（`tools/e2e_bgroup.py`：operator<< 实查 / friend / 容器内容打印 / 成员级展开 / 表达式级观测 / 自定义标记 / 目录批量 / strip 字节级还原闭环 / 自定义模板 / 无 iostream 自动补 include / PCH 等价性 / 降级（条目缺失、db 不可读、解析失败））；三平台跑 MCP 模式 E2E（`tools/e2e_mcp.py`：协议握手 / AST 缓存命中省时 / stats 统计 / 多目标单趟 / write+strip 闭环 / 大文件缓存 AST 落盘 / 进度通知 / 会话降级 / 错误协议）；Linux 额外跑 **`src/clang` 覆盖率门禁**（gcovr，同一构建以 `--coverage` 插桩，跑完全部单测与 E2E 后统计行覆盖：**行 85.5%（1366/1598）、函数 96.9%**，门禁 ≥ 80）。

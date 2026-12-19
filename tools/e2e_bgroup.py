@@ -268,9 +268,9 @@ def main():
         fail("whole-line selection should fall back to line marker on line %d: %s" %
              (gadget_line, json.dumps(d_line)))
 
-    # H) PCH 缓存：同步构建（--logc-internal-pch）→ 命中缓存的运行必须与
+    # H) PCH 缓存：公开 --prewarm 同步构建预热，之后命中缓存的运行必须与
     #    裸解析产出完全一致的 JSON（等价性），且缓存目录只留当前哈希。
-    r = subprocess.run([exe, "--logc-internal-pch", "--file", noise_src,
+    r = subprocess.run([exe, "--prewarm", "--file", noise_src,
                         "--compile-commands", cc_noise],
                        capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:

@@ -3,6 +3,36 @@
 本项目遵循大致语义化版本；版本号唯一来源是 [CMakeLists.txt](CMakeLists.txt) 的
 `project(VERSION ...)`（`--version` 与 MCP `serverInfo.version` 同源）。
 
+## v0.6.1（2026-12-19）
+
+### 新增
+
+- **`--prewarm`**：公开的 PCH 预热命令——`logcommenter --prewarm --file <src>
+  --compile-commands <cc>` 同步构建 `<compile_commands>.logc-pch/<hash>/` 后退出 0
+  （不产出 edit；缺 `--file` / `--compile-commands` 退出 2；构建失败退出 1）。与后台
+  自动构建共用同一缓存路径，适合在 CI、编辑器启动或重模板工程首次交互前预热：之后
+  首次 `inject` / `comment` 直接命中 PCH（合成重 TU 实测 `--prewarm` 1.65s，随后
+  inject 0.60s；未预热冷解析约 1.8–2.2s）。隐藏旗标 `--logc-internal-pch` 保留给后台
+  自动构建。
+- **MCP 客户端 / 编辑器接入指南**：[docs/MCP_CLIENTS.md](docs/MCP_CLIENTS.md)
+  （通用 `mcpServers` 配置、四个工具参数与示例、进度通知、缓存模型、环境变量调优），
+  以及仅依赖 Python 标准库的最小可运行客户端
+  [examples/mcp_smoke.py](examples/mcp_smoke.py)（握手 → stats → inject ×2 → stats）。
+
+### 性能 / N8
+
+- 后台 PCH 构建降优先级（Windows `BELOW_NORMAL_PRIORITY_CLASS` + `CREATE_NO_WINDOW`，
+  替换 `_spawnl(_P_DETACH)`；POSIX `nice(10)`）：不再与前台冷解析抢 CPU。合成重 TU
+  （80 头 / 960 模板类）实测首次解析（并发后台 PCH）2.2s → ~2.0s；无后台构建基线 ~1.6s。
+- `tools/bench_parse.py` 增加 `prewarm_ms` 与 `after_prewarm_inject_ms` 指标：本次实测
+  cold 2178ms / PCH 暖 578ms / MCP 首次 parse 563ms / AST 缓存命中 34ms /
+  `--prewarm` 1648ms / 预热后 inject 597ms。真实重工程冷解析仍超 1–2s NFR，继续跟踪。
+
+### 测试
+
+- `test_args` 增加 `--prewarm` 解析用例；B 组 H 场景改用公开 `--prewarm` 构建 PCH；
+  core 单测 105→106 cases / 3713→3717 checks。
+
 ## v0.6.0（2026-12-18）
 
 自 v0.5.0 以来的核心演进：**三平台可用（新增 macOS arm64）、观测能力从"变量"扩展到

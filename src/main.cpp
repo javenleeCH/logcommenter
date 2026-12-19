@@ -49,6 +49,8 @@ static void usage(const char *prog) {
       "                            校验，写失败时退出码 1\n"
       "  --compile-commands PATH  compile_commands.json 路径（省略则自 --file\n"
       "                            所在目录逐级向上探测）\n"
+      "  --prewarm                同步预热 PCH 前置头缓存（<compile_commands>.logc-pch）\n"
+      "                            后退出；之后首次 --inject/--comment 即命中 PCH\n"
       "  --version                打印版本后退出\n"
       "  --help                   帮助\n",
       prog, prog, prog, prog);
@@ -71,8 +73,15 @@ int main(int argc, const char **argv) {
   }
   // MCP 服务模式：stdio JSON-RPC 循环（索引常驻 + AST 缓存）。
   if (a.mcp) return runMcpServer(argv[0]);
-  // 内部路径：PCH 缓存构建（由引擎后台 detach 自调用）
-  if (a.internalPch) {
+  // PCH 预热：公开 --prewarm 与隐藏的 --logc-internal-pch（后台 detach 自调）
+  // 共用同一同步构建路径；成功后退出 0，不产出 edit；之后 --inject/--comment
+  // 命中 PCH（重 TU 首次实际解析即可走暖路径）。构建失败退出 1。
+  if (a.internalPch || a.prewarm) {
+    if (a.file.empty() || a.compileJson.empty()) {
+      std::fprintf(stderr,
+                   "error: --prewarm needs --file and --compile-commands\n");
+      return 2;
+    }
     std::string perr;
     if (!buildPchCache(a, a.compileJson, argv[0], &perr)) {
       std::fprintf(stderr, "error: pch build: %s\n", perr.c_str());
