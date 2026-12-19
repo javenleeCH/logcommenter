@@ -1,12 +1,12 @@
 {
-    "version": "0.6.0",
-    "description": "C++ 源码日志工具：类型感知观测日志注入 / 一键注释 / 移除（基于 Clang/LibTooling；--mcp 常驻服务模式 AST 缓存加速；支持 macOS/Linux/Windows）",
+    "version": "0.6.1",
+    "description": "C++ 源码日志工具：类型感知观测日志注入 / 一键注释 / 移除（基于 Clang/LibTooling；--mcp 常驻服务模式 AST 缓存加速；--prewarm 预热 PCH；支持 macOS/Linux/Windows）",
     "homepage": "https://github.com/javenleeCH/logcommenter",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/javenleeCH/logcommenter/releases/download/v0.6.0/logcommenter-windows-x86_64.zip",
-            "hash": "3e960e96178d1fcb184c7e676ef3c554485b45cba53d17789e62719cbe2c81d3"
+            "url": "https://github.com/javenleeCH/logcommenter/releases/download/v0.6.1/logcommenter-windows-x86_64.zip",
+            "hash": "b70b9582e1a15d7922a4e5838d33a6d2a0a168f4a84538fed46e3f0fc9369c69"
         }
     },
     "bin": "logcommenter.exe",
